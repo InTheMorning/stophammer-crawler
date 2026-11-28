@@ -717,6 +717,15 @@ async fn post_ingest_payload(
         "feed_data": feed_data,
         "redirects": redirects,
     });
+    // `stophammer` ADR 0112 §2: the ingest body carries no
+    // `podcast_namespace`. The node does not read it, and it makes a long
+    // podcast body larger.
+    if let Some(feed_data) = payload
+        .get_mut("feed_data")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        feed_data.remove("podcast_namespace");
+    }
     if config.force_reingest {
         payload["force_reingest"] = serde_json::json!(true);
     }
@@ -2197,6 +2206,31 @@ pub(crate) mod tests {
             Some("accepted"),
             "the row must carry the node's answer to the fresh submission"
         );
+    }
+
+    #[tokio::test]
+    async fn the_ingest_body_has_no_podcast_namespace() {
+        let (feed_addr, feed_handle) =
+            spawn_stub(stub_response("HTTP/1.1 200 OK", &[], FRESH_BODY.as_bytes())).await;
+        let (ingest_addr, ingest_handle) = spawn_stub(stub_response(
+            "HTTP/1.1 200 OK",
+            &[("content-type", "application/json")],
+            br#"{"accepted":true}"#,
+        ))
+        .await;
+
+        let client = reqwest::Client::new();
+        let config = test_config(format!("http://{ingest_addr}/ingest/feed"));
+        let feed_url = format!("http://{feed_addr}/feed.xml");
+
+        let _report = crawl_feed_report(&client, &feed_url, &config, None).await;
+
+        feed_handle.await.expect("feed stub task");
+        let ingest_request = ingest_handle.await.expect("ingest stub task");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&ingest_request.body).expect("parse ingest body as json");
+
+        assert!(payload["feed_data"].get("podcast_namespace").is_none());
     }
 
     /// Proves `stophammer` ADR 0051 §5, the `200` node-conflict row: the row
