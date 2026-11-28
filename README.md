@@ -238,6 +238,40 @@ A candidate that fails waits 7 days before the next attempt. The wait is in
 `music_list_attempts`. `import` keeps its schedule until the measurement of
 ADR 0081 section 10 is complete.
 
+### podcastindex-tag
+
+Read each page of one PodcastIndex tag list (`/podcasts/bytag`), and write
+one NDJSON row for each feed. Each row has `id`, `title`, `url` and
+`podcastGuid`. The mode is for research counts. It fetches no feed and sends
+nothing to the node.
+
+The mode sends one request at a time, and it waits between the requests. It
+stops at the first error, also at a `429`. It reads from `start_at=1` until a
+page has no feeds.
+
+```bash
+PODCASTINDEX_API_KEY=key \
+PODCASTINDEX_API_SECRET=secret \
+stophammer-crawler podcastindex-tag \
+  --tag podcast-valueTimeSplit \
+  --output ./vts_feeds.ndjson
+```
+
+At the end, the mode writes its counts to standard output. They are the
+requests, the pages with feeds, the feeds, the distinct feed IDs and the
+`total` value of the API.
+
+#### podcastindex-tag options
+
+| Flag | Env | Default | Description |
+|------|-----|---------|-------------|
+| `--tag <name>` | | `podcast-valueTimeSplit` | The tag parameter of `/podcasts/bytag`: letters, digits and `-` only |
+| `--max <n>` | | `5000` | The `max` value of each request, from 1 to 5000 |
+| `--output <path>` | | `./podcastindex_tag.ndjson` | The NDJSON output file |
+| `--page-delay-ms <ms>` | | `2000` | The wait between two requests |
+| `--max-requests <n>` | | `200` | The largest number of requests in one run |
+| `--api-base <url>` | `PODCASTINDEX_API_BASE` | `https://api.podcastindex.org/api/1.0` | API base URL. Use another value only with a local test server |
+
 ### import
 
 Batch-scan a PodcastIndex snapshot for music feeds:
@@ -590,7 +624,8 @@ replay:
   Override the PodcastIndex snapshot archive URL for
   import mode.
 - **`PODCASTINDEX_API_KEY`** and **`PODCASTINDEX_API_SECRET`** --
-  Credentials for the PodcastIndex API (podcastindex mode, ADR 0081). Keep
+  Credentials for the PodcastIndex API (the modes podcastindex, ADR 0081,
+  and podcastindex-tag). Keep
   them outside Git.
 - **`PODCASTINDEX_API_BASE`** --
   Base URL of the PodcastIndex API. Use another value only with a local test

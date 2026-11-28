@@ -174,6 +174,22 @@ mod tests {
     }
 
     #[test]
+    fn podcastindex_tag_defaults_to_the_value_time_split_tag() {
+        let cli = Cli::try_parse_from(["stophammer-crawler", "podcastindex-tag"])
+            .expect("podcastindex-tag must parse with no flags");
+        let Mode::PodcastindexTag { tag, max, .. } = cli.mode else {
+            panic!("expected the podcastindex-tag subcommand");
+        };
+        assert_eq!(tag, "podcast-valueTimeSplit");
+        assert_eq!(max, 5000);
+        assert!(
+            Cli::try_parse_from(["stophammer-crawler", "podcastindex-tag", "--max", "5001"])
+                .is_err(),
+            "max must be from 1 to 5000"
+        );
+    }
+
+    #[test]
     fn no_revalidate_defaults_to_false() {
         let cli = Cli::try_parse_from(["stophammer-crawler", "feed"])
             .expect("feed must parse with no flags");
@@ -401,6 +417,41 @@ enum Mode {
         dry_run: bool,
     },
 
+    /// Read each page of one `PodcastIndex` tag list (`/podcasts/bytag`) and
+    /// write its rows as NDJSON. The mode sends one request at a time, stops
+    /// at the first error and sends nothing to the node. Set
+    /// `PODCASTINDEX_API_KEY` and `PODCASTINDEX_API_SECRET`.
+    #[command(name = "podcastindex-tag")]
+    PodcastindexTag {
+        /// The tag parameter name of `/podcasts/bytag`
+        #[arg(long, default_value = "podcast-valueTimeSplit")]
+        tag: String,
+
+        /// The `max` value of each request
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=5000))]
+        max: u32,
+
+        /// The NDJSON output file, one row for each feed
+        #[arg(long, default_value = "./podcastindex_tag.ndjson")]
+        output: String,
+
+        /// The wait between two requests, in milliseconds
+        #[arg(long, default_value_t = 2000)]
+        page_delay_ms: u64,
+
+        /// The largest number of requests in one run
+        #[arg(long, default_value_t = 200, value_parser = parse_positive_usize)]
+        max_requests: usize,
+
+        /// Base URL of the `PodcastIndex` API. Use a local test server only
+        #[arg(
+            long,
+            env = "PODCASTINDEX_API_BASE",
+            default_value = podcastindex_api::DEFAULT_API_BASE
+        )]
+        api_base: String,
+    },
+
     /// Replay cached NDJSON rows into stophammer without re-fetching feeds
     Ndjson {
         /// Path to cached feed NDJSON file
@@ -596,6 +647,24 @@ async fn main() {
                 force,
                 revalidate,
                 dry_run,
+            })
+            .await;
+        }
+        Mode::PodcastindexTag {
+            tag,
+            max,
+            output,
+            page_delay_ms,
+            max_requests,
+            api_base,
+        } => {
+            modes::podcastindex_tag::run(modes::podcastindex_tag::TagOptions {
+                api_base,
+                tag,
+                max,
+                output,
+                page_delay_ms,
+                max_requests,
             })
             .await;
         }

@@ -1,8 +1,9 @@
 //! The `PodcastIndex` API client (`stophammer` ADR 0081 §1 to §3).
 //!
-//! The mode `podcastindex` sends one request to the music list. This module
-//! reads the credentials, signs that request and gives the rows of the list.
-//! No credential value reaches a log, an error text or a `Debug` output.
+//! The mode `podcastindex` sends one request to the music list. The mode
+//! `podcastindex-tag` reads the pages of one tag list. This module reads the
+//! credentials, signs each request and gives the rows of each list. No
+//! credential value reaches a log, an error text or a `Debug` output.
 
 use std::fmt;
 
@@ -89,15 +90,9 @@ pub fn auth_headers(credentials: &Credentials, unix_time: i64) -> [(&'static str
     ]
 }
 
-/// Parse the body of the music list.
-///
-/// # Errors
-///
-/// Returns an error text when the body is not JSON, when `status` is not
-/// true, or when a row has no `id` or no `url`.
-pub fn parse_music_list(body: &[u8]) -> Result<Vec<MusicListRow>, String> {
-    let json: Value =
-        serde_json::from_slice(body).map_err(|e| format!("music list is not JSON: {e}"))?;
+/// Parse `body` as JSON and give its `feeds` array. `what` names the list in
+/// each error text.
+fn feeds_of<'a>(json: &'a Value, what: &str) -> Result<&'a Vec<Value>, String> {
     let status_ok = match json.get("status") {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => s == "true",
@@ -108,36 +103,204 @@ pub fn parse_music_list(body: &[u8]) -> Result<Vec<MusicListRow>, String> {
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("no description");
-        return Err(format!("music list status is not true: {description}"));
+        return Err(format!("{what} status is not true: {description}"));
     }
-    let feeds = json
-        .get("feeds")
+    json.get("feeds")
         .and_then(Value::as_array)
-        .ok_or_else(|| "music list has no feeds array".to_string())?;
-    feeds
+        .ok_or_else(|| format!("{what} has no feeds array"))
+}
+
+fn json_of(body: &[u8], what: &str) -> Result<Value, String> {
+    serde_json::from_slice(body).map_err(|e| format!("{what} is not JSON: {e}"))
+}
+
+/// Give the `id` and the `url` of one feed row, or an error text.
+fn id_and_url(feed: &Value, index: usize, what: &str) -> Result<(i64, String), String> {
+    let id = feed
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("{what} row {index} has no id"))?;
+    let url = feed
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{what} row {index} has no url"))?
+        .to_string();
+    Ok((id, url))
+}
+
+fn optional_text(feed: &Value, name: &str) -> Option<String> {
+    feed.get(name).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Read an integer field that the API gives as a number or as text.
+fn optional_i64(json: &Value, name: &str) -> Option<i64> {
+    match json.get(name)? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Parse the body of the music list.
+///
+/// # Errors
+///
+/// Returns an error text when the body is not JSON, when `status` is not
+/// true, or when a row has no `id` or no `url`.
+pub fn parse_music_list(body: &[u8]) -> Result<Vec<MusicListRow>, String> {
+    const WHAT: &str = "music list";
+    let json = json_of(body, WHAT)?;
+    feeds_of(&json, WHAT)?
         .iter()
         .enumerate()
         .map(|(index, feed)| {
-            let id = feed
-                .get("id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| format!("music list row {index} has no id"))?;
-            let url = feed
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("music list row {index} has no url"))?
-                .to_string();
-            let podcast_guid = feed
-                .get("podcastGuid")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let (id, url) = id_and_url(feed, index, WHAT)?;
             Ok(MusicListRow {
                 id,
                 url,
-                podcast_guid,
+                podcast_guid: optional_text(feed, "podcastGuid"),
             })
         })
         .collect()
+}
+
+/// One row of a tag list (`/podcasts/bytag`). The mode keeps only these
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagListRow {
+    /// The `PodcastIndex` feed ID.
+    pub id: i64,
+    /// The title that `PodcastIndex` holds, when it gives one.
+    pub title: Option<String>,
+    /// The feed URL that `PodcastIndex` holds.
+    pub url: String,
+    /// The GUID that `PodcastIndex` holds. `None` when the list gives none.
+    pub podcast_guid: Option<String>,
+}
+
+/// One page of a tag list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagListPage {
+    /// The rows of the page.
+    pub rows: Vec<TagListRow>,
+    /// The `start_at` value of the next page, when the API gives one.
+    pub next_start_at: Option<i64>,
+    /// The `total` value of the API, when it gives one.
+    pub total: Option<i64>,
+}
+
+/// The largest `max` value that `/podcasts/bytag` accepts.
+pub const TAG_PAGE_MAX: u32 = 5000;
+
+/// Parse the body of one tag list page.
+///
+/// # Errors
+///
+/// Returns an error text when the body is not JSON, when `status` is not
+/// true, or when a row has no `id` or no `url`.
+pub fn parse_tag_page(body: &[u8]) -> Result<TagListPage, String> {
+    const WHAT: &str = "tag list";
+    let json = json_of(body, WHAT)?;
+    let rows = feeds_of(&json, WHAT)?
+        .iter()
+        .enumerate()
+        .map(|(index, feed)| {
+            let (id, url) = id_and_url(feed, index, WHAT)?;
+            Ok(TagListRow {
+                id,
+                title: optional_text(feed, "title"),
+                url,
+                podcast_guid: optional_text(feed, "podcastGuid"),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(TagListPage {
+        rows,
+        next_start_at: optional_i64(&json, "nextStartAt"),
+        total: optional_i64(&json, "total"),
+    })
+}
+
+/// Returns `true` when `tag` is a tag parameter name: ASCII letters, digits
+/// and `-` only. The name goes into the query text with no encoding.
+#[must_use]
+pub fn is_tag_name(tag: &str) -> bool {
+    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Send one signed `GET` to `url` and give the body of a `200` answer.
+/// `what` names the list in each error text.
+async fn signed_get(
+    client: &reqwest::Client,
+    url: &str,
+    credentials: &Credentials,
+    user_agent: &str,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let unix_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system clock is before 1970".to_string())?
+        .as_secs();
+    let unix_time =
+        i64::try_from(unix_time).map_err(|_| "system clock is too large".to_string())?;
+    let mut request = client.get(url).header("User-Agent", user_agent);
+    for (name, value) in auth_headers(credentials, unix_time) {
+        request = request.header(name, value);
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|e| format!("{what} request failed: {}", e.without_url()))?;
+    let status = response.status();
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| format!("{what} body read failed: {}", e.without_url()))?;
+        let Some(chunk) = chunk else { break };
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(format!("{what} body is over 64 MiB"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if status.as_u16() != 200 {
+        let head = &body[..body.len().min(ERROR_BODY_BYTES)];
+        return Err(format!(
+            "{what} status {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(head)
+        ));
+    }
+    Ok(body)
+}
+
+/// Send one signed request for one page of the tag list `tag`, from the feed
+/// ID `start_at`, with at most `max` rows.
+///
+/// # Errors
+///
+/// Returns an error text when `tag` is not a tag name, when `max` is not from
+/// 1 to 5000, when the request fails, when the status is not 200, or when
+/// the body does not parse. The text holds no header value.
+pub async fn fetch_tag_page(
+    client: &reqwest::Client,
+    api_base: &str,
+    credentials: &Credentials,
+    user_agent: &str,
+    tag: &str,
+    start_at: i64,
+    max: u32,
+) -> Result<TagListPage, String> {
+    if !is_tag_name(tag) {
+        return Err(format!("tag {tag:?} is not a tag name"));
+    }
+    if !(1..=TAG_PAGE_MAX).contains(&max) {
+        return Err(format!("max {max} is not from 1 to {TAG_PAGE_MAX}"));
+    }
+    let url = format!("{api_base}/podcasts/bytag?{tag}&start_at={start_at}&max={max}");
+    let body = signed_get(client, &url, credentials, user_agent, "tag list").await?;
+    parse_tag_page(&body)
 }
 
 /// Send one signed request to the music list and give its rows.
@@ -153,43 +316,8 @@ pub async fn fetch_music_list(
     credentials: &Credentials,
     user_agent: &str,
 ) -> Result<Vec<MusicListRow>, String> {
-    let unix_time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "system clock is before 1970".to_string())?
-        .as_secs();
-    let unix_time =
-        i64::try_from(unix_time).map_err(|_| "system clock is too large".to_string())?;
     let url = format!("{api_base}/podcasts/bymedium?medium=music");
-    let mut request = client.get(&url).header("User-Agent", user_agent);
-    for (name, value) in auth_headers(credentials, unix_time) {
-        request = request.header(name, value);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("music list request failed: {}", e.without_url()))?;
-    let status = response.status();
-    let mut response = response;
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        let chunk = response
-            .chunk()
-            .await
-            .map_err(|e| format!("music list body read failed: {}", e.without_url()))?;
-        let Some(chunk) = chunk else { break };
-        if body.len() + chunk.len() > MAX_BODY_BYTES {
-            return Err("music list body is over 64 MiB".to_string());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    if status.as_u16() != 200 {
-        let head = &body[..body.len().min(ERROR_BODY_BYTES)];
-        return Err(format!(
-            "music list status {}: {}",
-            status.as_u16(),
-            String::from_utf8_lossy(head)
-        ));
-    }
+    let body = signed_get(client, &url, credentials, user_agent, "music list").await?;
     parse_music_list(&body)
 }
 
@@ -328,6 +456,76 @@ mod tests {
         assert!(request.contains("x-auth-date: "));
         assert!(request.contains("authorization: "));
         assert!(request.contains("user-agent: test-agent/1"));
+    }
+
+    const TAG_PAGE: &str = r#"{"status":"true","count":2,"total":7,"nextStartAt":42,"feeds":[
+        {"id":3,"title":"Show A","url":"https://a.example/feed","podcastGuid":"guid-a"},
+        {"id":41,"url":"https://b.example/feed"}]}"#;
+
+    #[test]
+    fn parse_tag_page_gives_the_rows_the_next_start_and_the_total() {
+        let page = parse_tag_page(TAG_PAGE.as_bytes()).expect("the page parses");
+        assert_eq!(page.next_start_at, Some(42));
+        assert_eq!(page.total, Some(7));
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].title.as_deref(), Some("Show A"));
+        assert_eq!(page.rows[0].podcast_guid.as_deref(), Some("guid-a"));
+        assert_eq!(page.rows[1].title, None);
+        assert_eq!(page.rows[1].id, 41);
+    }
+
+    #[test]
+    fn parse_tag_page_reads_numbers_given_as_text() {
+        let body = r#"{"status":true,"nextStartAt":"9","total":"3","feeds":[]}"#;
+        let page = parse_tag_page(body.as_bytes()).expect("the page parses");
+        assert_eq!(page.next_start_at, Some(9));
+        assert_eq!(page.total, Some(3));
+        assert!(page.rows.is_empty());
+    }
+
+    #[test]
+    fn tag_name_accepts_letters_digits_and_hyphens_only() {
+        assert!(is_tag_name("podcast-valueTimeSplit"));
+        assert!(!is_tag_name(""));
+        assert!(!is_tag_name("a&max=1"));
+        assert!(!is_tag_name("a b"));
+    }
+
+    #[tokio::test]
+    async fn fetch_tag_page_sends_the_tag_the_start_and_the_max() {
+        let (base, handle) = stub("HTTP/1.1 200 OK", TAG_PAGE).await;
+        let page = fetch_tag_page(
+            &reqwest::Client::new(),
+            &base,
+            &test_credentials(),
+            "test-agent/1",
+            "podcast-valueTimeSplit",
+            1,
+            5000,
+        )
+        .await
+        .expect("fetch succeeds");
+        assert_eq!(page.rows.len(), 2);
+        let request = handle.await.expect("stub task");
+        assert!(
+            request.contains("get /podcasts/bytag?podcast-valuetimesplit&start_at=1&max=5000 "),
+            "got: {request}"
+        );
+        assert!(request.contains("x-auth-key: key-secret-test-1"));
+        assert!(request.contains("user-agent: test-agent/1"));
+    }
+
+    #[tokio::test]
+    async fn fetch_tag_page_refuses_a_bad_tag_or_max_with_no_request() {
+        let client = reqwest::Client::new();
+        let credentials = test_credentials();
+        let base = "http://127.0.0.1:9";
+        for (tag, max) in [("a&b", 10), ("podcast-value", 0), ("podcast-value", 5001)] {
+            let error = fetch_tag_page(&client, base, &credentials, "ua", tag, 1, max)
+                .await
+                .expect_err("the arguments are refused");
+            assert!(!error.contains("request failed"), "got: {error}");
+        }
     }
 
     #[tokio::test]
