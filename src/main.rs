@@ -177,11 +177,20 @@ mod tests {
     fn podcastindex_tag_defaults_to_the_value_time_split_tag() {
         let cli = Cli::try_parse_from(["stophammer-crawler", "podcastindex-tag"])
             .expect("podcastindex-tag must parse with no flags");
-        let Mode::PodcastindexTag { tag, max, .. } = cli.mode else {
+        let Mode::PodcastindexTag {
+            tag, max, start_at, ..
+        } = cli.mode
+        else {
             panic!("expected the podcastindex-tag subcommand");
         };
         assert_eq!(tag, "podcast-valueTimeSplit");
         assert_eq!(max, 5000);
+        assert_eq!(start_at, 1);
+        assert!(
+            Cli::try_parse_from(["stophammer-crawler", "podcastindex-tag", "--start-at", "0"])
+                .is_err(),
+            "start_at must be 1 or more"
+        );
         assert!(
             Cli::try_parse_from(["stophammer-crawler", "podcastindex-tag", "--max", "5001"])
                 .is_err(),
@@ -431,6 +440,10 @@ enum Mode {
         #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=5000))]
         max: u32,
 
+        /// The `start_at` value of the first request: a `PodcastIndex` feed ID
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i64).range(1..))]
+        start_at: i64,
+
         /// The NDJSON output file, one row for each feed
         #[arg(long, default_value = "./podcastindex_tag.ndjson")]
         output: String,
@@ -653,6 +666,7 @@ async fn main() {
         Mode::PodcastindexTag {
             tag,
             max,
+            start_at,
             output,
             page_delay_ms,
             max_requests,
@@ -662,6 +676,7 @@ async fn main() {
                 api_base,
                 tag,
                 max,
+                start_at,
                 output,
                 page_delay_ms,
                 max_requests,

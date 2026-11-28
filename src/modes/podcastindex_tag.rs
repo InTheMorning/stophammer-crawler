@@ -23,6 +23,8 @@ pub struct TagOptions {
     pub tag: String,
     /// The `max` value of each request, from 1 to 5000.
     pub max: u32,
+    /// The `start_at` value of the first request.
+    pub start_at: i64,
     /// The NDJSON output file.
     pub output: String,
     /// The wait between two requests, in milliseconds.
@@ -63,13 +65,14 @@ fn next_start(start_at: i64, next_start_at: Option<i64>, rows: &[TagListRow]) ->
         .filter(|next| *next > start_at)
 }
 
-/// Read each page from `start_at=1` until a page has no rows.
+/// Read each page from `first_start_at` until a page has no rows.
 ///
 /// The run stops with an error after the first failed request, when no next
 /// `start_at` is larger than the last one, or after `max_requests` requests.
 /// The result keeps the rows of each page before the error.
 pub async fn collect_tag_list<F, Fut>(
     mut fetch_page: F,
+    first_start_at: i64,
     page_delay: Duration,
     max_requests: usize,
 ) -> TagListResult
@@ -84,7 +87,7 @@ where
         api_total: None,
         stop_error: None,
     };
-    let mut start_at = 1_i64;
+    let mut start_at = first_start_at;
     loop {
         if result.requests == max_requests {
             result.stop_error = Some(format!("stopped after {max_requests} requests"));
@@ -164,6 +167,7 @@ pub async fn run(options: TagOptions) {
     };
     let result = collect_tag_list(
         fetch_page,
+        options.start_at,
         Duration::from_millis(options.page_delay_ms),
         options.max_requests,
     )
@@ -240,6 +244,7 @@ mod tests {
                 let next = pages.borrow_mut().next().expect("a page for each request");
                 async move { next }
             },
+            1,
             Duration::ZERO,
             max_requests,
         )
@@ -286,6 +291,25 @@ mod tests {
         assert_eq!(seen, vec![1, 8_125_804], "the largest feed ID plus 1");
         assert_eq!(result.rows.len(), 3);
         assert_eq!(result.api_total, None, "total=null does not stop the run");
+    }
+
+    #[tokio::test]
+    async fn the_first_request_uses_the_given_start() {
+        let seen = RefCell::new(Vec::new());
+        let result = collect_tag_list(
+            |start_at| {
+                seen.borrow_mut().push(start_at);
+                async { Ok(page(&[], Some(1), None)) }
+            },
+            8_125_804,
+            Duration::ZERO,
+            10,
+        )
+        .await;
+        assert_eq!(result.stop_error, None);
+        assert_eq!(result.requests, 1);
+        assert!(result.rows.is_empty());
+        assert_eq!(seen.into_inner(), vec![8_125_804]);
     }
 
     #[tokio::test]

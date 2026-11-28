@@ -246,7 +246,7 @@ one NDJSON row for each feed. Each row has `id`, `title`, `url` and
 nothing to the node.
 
 The mode sends one request at a time, and it waits between the requests. It
-reads from `start_at=1` until a page has no feeds. When `nextStartAt` is
+reads from `--start-at` until a page has no feeds. When `nextStartAt` is
 missing or is not larger than `start_at`, the next request starts at the
 largest feed ID of the page plus 1. The mode then writes a log line.
 PodcastIndex gave `nextStartAt=1` for `start_at=1` on 2026-11-28.
@@ -272,6 +272,7 @@ requests, the pages with feeds, the feeds, the distinct feed IDs and the
 |------|-----|---------|-------------|
 | `--tag <name>` | | `podcast-valueTimeSplit` | The tag parameter of `/podcasts/bytag`: letters, digits and `-` only |
 | `--max <n>` | | `5000` | The `max` value of each request, from 1 to 5000 |
+| `--start-at <id>` | | `1` | The `start_at` value of the first request, a PodcastIndex feed ID |
 | `--output <path>` | | `./podcastindex_tag.ndjson` | The NDJSON output file |
 | `--page-delay-ms <ms>` | | `2000` | The wait between two requests |
 | `--max-requests <n>` | | `200` | The largest number of requests in one run |
