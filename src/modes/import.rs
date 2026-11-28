@@ -788,11 +788,14 @@ fn audit_dedupe_key(row: &ImportAuditRow) -> Option<ImportAuditDedupeKey> {
 
 // `stophammer` ADR 0060 §5: the audit keeps the medium set of the node
 // medium gate.
-fn is_audit_accepted_medium(raw_medium: &str) -> bool {
-    is_index_medium(raw_medium)
+fn is_audit_accepted_medium(raw_medium: &str, groups: &crate::node_mediums::NodeMediums) -> bool {
+    is_index_medium(raw_medium, groups)
 }
 
-fn should_record_audit_row(report: &CrawlReport) -> bool {
+fn should_record_audit_row(
+    report: &CrawlReport,
+    groups: &crate::node_mediums::NodeMediums,
+) -> bool {
     report.fetch_http_status == Some(200)
         && matches!(
             report.outcome,
@@ -801,7 +804,7 @@ fn should_record_audit_row(report: &CrawlReport) -> bool {
         && report.parsed_feed.as_ref().is_some_and(|feed| {
             feed.raw_medium
                 .as_deref()
-                .is_some_and(is_audit_accepted_medium)
+                .is_some_and(|medium| is_audit_accepted_medium(medium, groups))
         })
 }
 
@@ -839,13 +842,28 @@ fn run_audit_writer_loop(
     }
 }
 
+#[cfg(test)]
 fn build_import_audit_row(
     candidate: &CandidateRow,
     report: &CrawlReport,
     fetched_at: i64,
 ) -> Option<ImportAuditRow> {
+    build_import_audit_row_for_groups(
+        candidate,
+        report,
+        fetched_at,
+        &crate::node_mediums::NodeMediums::default_node(),
+    )
+}
+
+fn build_import_audit_row_for_groups(
+    candidate: &CandidateRow,
+    report: &CrawlReport,
+    fetched_at: i64,
+    groups: &crate::node_mediums::NodeMediums,
+) -> Option<ImportAuditRow> {
     let raw_xml = report.raw_xml.clone()?;
-    if !should_record_audit_row(report) {
+    if !should_record_audit_row(report, groups) {
         return None;
     }
 
@@ -885,9 +903,10 @@ pub(crate) fn build_audit_row_from_url(
     url: &str,
     report: &CrawlReport,
     fetched_at: i64,
+    groups: &crate::node_mediums::NodeMediums,
 ) -> Option<ImportAuditRow> {
     let raw_xml = report.raw_xml.clone()?;
-    if !should_record_audit_row(report) {
+    if !should_record_audit_row(report, groups) {
         return None;
     }
 
@@ -1327,18 +1346,28 @@ fn load_known_import_memory(
 
 // `stophammer` ADR 0060 §5: a medium outside the node medium gate is a
 // known non-music medium.
+#[cfg(test)]
 fn is_skip_known_non_music(raw_medium: &str) -> bool {
-    !is_index_medium(raw_medium)
+    is_skip_known_non_music_for_groups(
+        raw_medium,
+        &crate::node_mediums::NodeMediums::default_node(),
+    )
+}
+
+fn is_skip_known_non_music_for_groups(
+    raw_medium: &str,
+    groups: &crate::node_mediums::NodeMediums,
+) -> bool {
+    !is_index_medium(raw_medium, groups)
 }
 
 fn is_known_medium_gate_rejection(known: &KnownImportMemory) -> bool {
     matches!(
         known.fetch_outcome.as_str(),
         "rejected" | "skipped_known_irrelevant"
-    ) && known
-        .outcome_reason
-        .as_deref()
-        .is_some_and(|reason| reason.starts_with("[medium_music]"))
+    ) && known.outcome_reason.as_deref().is_some_and(|reason| {
+        reason.starts_with("[medium_music]") || reason.starts_with("[medium_group]")
+    })
 }
 
 /// `stophammer` ADR 0074 §3b: a memory row of a channel with no `<title>` or
@@ -1360,10 +1389,25 @@ fn is_known_successful_ingest(known: &KnownImportMemory) -> bool {
         )
 }
 
+#[cfg(test)]
 fn known_skip_kind(
     known: Option<&KnownImportMemory>,
     skip_known_non_music: bool,
     skip_known_success: bool,
+) -> Option<KnownSkipKind> {
+    known_skip_kind_for_groups(
+        known,
+        skip_known_non_music,
+        skip_known_success,
+        &crate::node_mediums::NodeMediums::default_node(),
+    )
+}
+
+fn known_skip_kind_for_groups(
+    known: Option<&KnownImportMemory>,
+    skip_known_non_music: bool,
+    skip_known_success: bool,
+    groups: &crate::node_mediums::NodeMediums,
 ) -> Option<KnownSkipKind> {
     known.and_then(|memory| {
         if skip_known_success && is_known_successful_ingest(memory) {
@@ -1375,7 +1419,7 @@ fn known_skip_kind(
             && (memory
                 .raw_medium
                 .as_deref()
-                .is_some_and(is_skip_known_non_music)
+                .is_some_and(|medium| is_skip_known_non_music_for_groups(medium, groups))
                 || is_known_medium_gate_rejection(memory)
                 || is_known_unparsed_channel_without_medium(memory))
         {
@@ -1743,6 +1787,19 @@ pub async fn run(
     revalidate: bool,
 ) {
     let scope = ImportScope::from_wavlake_only(wavlake_only);
+    let ingest_url = crate::modes::refresh::ingest_url_from_env();
+    let origin =
+        crate::modes::refresh::query_origin_from_ingest_url(&ingest_url).unwrap_or_else(|err| {
+            eprintln!("import: failed to locate node origin: {err}");
+            std::process::exit(1);
+        });
+    let node_client = reqwest::Client::new();
+    let node_mediums = crate::node_mediums::NodeMediums::read(&node_client, &origin)
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("import: failed to read node groups: {err}");
+            std::process::exit(1);
+        });
     let audit_append = effective_audit_append(audit_replace, audit_output.as_deref());
     let _state_lock = if dry_run {
         None
@@ -1854,10 +1911,11 @@ pub async fn run(
         if dry_run {
             for row in &batch {
                 let guid_display = row.podcast_guid.as_deref().unwrap_or("(none)");
-                if let Some(skip_kind) = known_skip_kind(
+                if let Some(skip_kind) = known_skip_kind_for_groups(
                     known_memory.get(&row.id),
                     skip_known_non_music,
                     skip_known_success,
+                    &node_mediums,
                 ) {
                     eprintln!(
                         "  [dry-run] would_{} id={} guid={guid_display} {}",
@@ -1908,6 +1966,7 @@ pub async fn run(
                     let known_memory = Arc::clone(&known_memory);
                     let wavlake_throttle = wavlake_throttle.as_ref().map(Arc::clone);
                     let skip_db = Arc::clone(&skip_db);
+                    let node_mediums = node_mediums.clone();
                     let cache = cache.clone();
                     move || async move {
                         let attempted_at = Utc::now().timestamp();
@@ -1915,8 +1974,11 @@ pub async fn run(
 
                         // Check shared cross-mode skip DB before mode-specific checks
                         if skip_known_non_music
-                            && let Some(reason) =
-                                skip_db.lock().unwrap().should_skip(&row.url, None)
+                            && let Some(reason) = skip_db.lock().unwrap().should_skip_for_groups(
+                                &row.url,
+                                None,
+                                &node_mediums,
+                            )
                         {
                             skipped.fetch_add(1, Ordering::Relaxed);
                             eprintln!(
@@ -1926,10 +1988,11 @@ pub async fn run(
                             return;
                         }
 
-                        if let Some(skip_kind) = known_skip_kind(
+                        if let Some(skip_kind) = known_skip_kind_for_groups(
                             known_memory.get(&row.id),
                             skip_known_non_music,
                             skip_known_success,
+                            &node_mediums,
                         ) {
                             skipped.fetch_add(1, Ordering::Relaxed);
                             let memory_row = ImportMemoryRow::skipped_known(
@@ -1980,8 +2043,12 @@ pub async fn run(
                             .unwrap()
                             .record_outcome(&row.url, &report, "import");
                         if let Some(audit_tx) = &audit_tx
-                            && let Some(audit_row) =
-                                build_import_audit_row(&row, &report, attempted_at)
+                            && let Some(audit_row) = build_import_audit_row_for_groups(
+                                &row,
+                                &report,
+                                attempted_at,
+                                &node_mediums,
+                            )
                         {
                             enqueue_import_audit(audit_tx, audit_row);
                         }

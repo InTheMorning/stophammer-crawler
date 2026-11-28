@@ -140,9 +140,15 @@ stophammer-crawler --force feed https://example.com/feed.xml
 Run a corrective pass over the feeds the node already holds. The mode reads the
 feed list of the node, then runs the same pipeline as `feed` over it.
 
-The corpus comes from `GET /v1/feeds/recent` at `limit=100` and `medium=all`,
-paged to the end. The mode derives that address from the origin of
-`INGEST_URL`, so it reads the node it writes to. It reads no local database,
+The mode first reads the groups of the node from `GET /node/info`. A node
+with no `mediums` field holds only `music` with the admission `open`. The
+corpus comes from `feeds/recent` at `limit=100` and `medium=all` on the path
+of each `open` group, and from `GET /node/publisher-feeds`. Each list is paged
+to the end. The path of `music` is `/v1`, and the path of each other group is
+`/{group}/v1` (`stophammer` ADR 0110 §9.3).
+
+The `podcastindex` mode reads the same lists. The mode derives each address from the origin of `INGEST_URL`, so
+it reads the node it writes to. It reads no local database,
 because `feed_skip.db` and `import_state.db` record what the crawler attempted
 and not what the index holds. stophammer ADR 0047 owns this decision.
 
@@ -535,12 +541,23 @@ stophammer-crawler gossip
 status, outcome, medium, attempt count). With `--skip-known-non-music`, feeds
 proven irrelevant by a prior crawl are skipped on future notifications:
 
-- HTTP 200 with a non-music, non-publisher `raw_medium`, or
-- a `[medium_music]` rejection (including absent `podcast:medium`)
+- HTTP 200 with a `raw_medium` that is in no `open` group of the node and is
+  not `publisher`, or
+- a `[medium_music]` or `[medium_group]` refusal for a medium in no `open`
+  group.
 
-The shared skip database also skips a feed for 7 days after a parse error, or
-after a node `413` for a feed with no `podcast:medium` (`stophammer` ADR 0030).
-After 7 days, one fetch tries the feed again.
+The gossip, import and refresh modes read the groups of the node from
+`GET /node/info` at the start of each pass (`stophammer` ADR 0110 §9.1 and
+§9.2). The refusal `[publisher] publisher_not_named`, and a refusal of a feed
+with no `podcast:medium`, skip the feed for 30 days (ADR 0110 §9.4). A follow
+from the publisher reference of a music feed does not read the skip.
+
+The shared skip database also skips a feed for 7 days after a parse error or
+after a node `413` (`stophammer` ADR 0030, ADR 0110 §9.8). The `413` rule
+applies to each feed. After 7 days, one fetch tries the feed again.
+
+No skip applies while the last answer of the node has `retire_pending: true`
+(ADR 0110 §10.5).
 
 Fetch errors (404, 429, timeouts), a node `429` and prior successful feeds are
 never skipped. `--skip-ttl-days <n>` expires skip decisions after N days so
@@ -572,7 +589,10 @@ again, at most 6 times in all. It waits for the `Retry-After` of the node, or
 by default. The file holds the validators and the last body of each URL the
 crawler fetched. The crawler sends a conditional GET when the cache holds a
 row for that URL. A `304` answer skips the ingest POST when the node already
-holds that content.
+holds that content. The crawler sends the kept body again after
+`[publisher] publisher_not_named` or while the node reports
+`retire_pending: true`. At the first start of this release, the crawler
+clears each cached node answer `rejected` one time (ADR 0110 §10.6).
 
 A forced pass still submits the kept body on a `304`. Pass `--no-revalidate`
 to send no conditional header, for a host that answers with an incorrect

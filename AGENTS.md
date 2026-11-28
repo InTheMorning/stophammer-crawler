@@ -74,10 +74,14 @@ music feeds through the `feed` pipeline, and a failed candidate waits 7 days.
 complete.
 
 The fetch cache keeps no row for a medium rejection or for an ingest answer
-of `413` (`CrawlOutcome::keeps_no_cache_row`). The skip list stops the next
-fetch of a non-music feed, and the node refuses a request body over 2 MiB each
+of `413` (`CrawlOutcome::keeps_no_cache_row`). The skip list waits seven days
+after a `413` for each feed. The node refuses a request body over 2 MiB each
 time. On 2026-09-25, 221 rows with the answer `ingest_error` held 216 MiB of
 the 252 MiB cache.
+
+A `304` sends the kept body again after `[publisher] publisher_not_named` or
+while `retire_pending` is true. No skip applies while `retire_pending` is true
+(`stophammer` ADR 0110 §10.5).
 
 `FORCE_REINGEST` and `--force` stay global to a run. `src/crawl.rs:350` adds
 `force_reingest` to each `/ingest/feed` payload, whatever the mode. Thus a

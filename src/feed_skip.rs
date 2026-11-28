@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, params};
 
 use crate::crawl::CrawlReport;
+use crate::node_mediums::NodeMediums;
 
 fn unix_now() -> i64 {
     i64::try_from(
@@ -27,40 +28,71 @@ type SkipLookupRow = (Option<i64>, String, Option<String>, Option<String>, i64);
 /// one fetch tries the URL again.
 pub const REPEATED_FAILURE_SKIP_DAYS: i64 = 7;
 
+/// Days that a refusal `[publisher] publisher_not_named`, or a refusal of a
+/// feed with no medium, stops the fetch of its URL (`stophammer` ADR 0110
+/// §9.4). After this age, one fetch tries the URL again.
+pub const PRIOR_REFUSAL_RETRY_DAYS: i64 = 30;
+
 /// Gives the skip reason when `outcome` and `reason` are a failure that the
-/// same body gives again at each fetch: a parse error, or a node `413` for a
-/// body with no `podcast:medium`. The caller has already checked that the
+/// same body gives again at each fetch: a parse error, or a node `413`
+/// (`stophammer` ADR 0110 §9.8). The caller has already checked that the
 /// fetch gave `200`.
-fn repeated_failure(outcome: &str, reason: Option<&str>, medium: Option<&str>) -> Option<String> {
+fn repeated_failure(outcome: &str, reason: Option<&str>) -> Option<String> {
     match outcome {
         "parse_error" => Some(format!("prior parse error: {}", reason.unwrap_or_default())),
-        "ingest_error"
-            if medium.is_none() && reason.is_some_and(|r| r.starts_with("ingest http 413")) =>
-        {
-            Some("prior node 413 for a feed with no medium".to_string())
+        "ingest_error" if reason.is_some_and(|r| r.starts_with("ingest http 413")) => {
+            Some("prior node 413".to_string())
         }
         _ => None,
     }
 }
 
-/// Gives the skip reason for a prior medium-gate rejection, or `None`.
+/// Gives the skip reason for a prior refusal, or `None` (`stophammer`
+/// ADR 0110 §9.4).
 ///
-/// A publisher feed that the node rejected before can pass now, because it
-/// can list only playlists (`stophammer` ADR 0101 §4), or because it now
-/// carries a block that retires its record (`stophammer` ADR 0057 §3). So its
-/// URL is not skipped. The shared skip list and the gossip feed memory both
-/// use this rule.
+/// - A refusal for a medium of an `open` group causes no skip.
+/// - A refusal for a medium of no `open` group causes a skip.
+/// - `[publisher] publisher_not_named`, or a refusal of a feed with no
+///   medium, causes a skip until `age_secs` is more than
+///   [`PRIOR_REFUSAL_RETRY_DAYS`].
+/// - No skip applies while the last answer has `retire_pending=true`.
+///
+/// A publisher feed with another refusal is not skipped. It can pass now,
+/// because it can list only playlists (`stophammer` ADR 0101 §4), or because
+/// it now carries a block that retires its record (`stophammer` ADR 0057 §3).
+/// The shared skip list and the gossip feed memory both use this rule.
 pub(crate) fn prior_medium_gate_skip(
     outcome: &str,
     reason: Option<&str>,
     medium: Option<&str>,
+    groups: &NodeMediums,
+    age_secs: i64,
 ) -> Option<String> {
+    let retry_due = age_secs > PRIOR_REFUSAL_RETRY_DAYS * 86_400;
     let reason = reason?;
-    let is_publisher = medium.is_some_and(|value| value.eq_ignore_ascii_case("publisher"));
-    (matches!(outcome, "rejected" | "skipped_known_irrelevant")
-        && reason.starts_with("[medium_music]")
-        && !is_publisher)
-        .then(|| format!("prior medium-gate rejection: {reason}"))
+    if outcome != "rejected" && outcome != "skipped_known_irrelevant" {
+        return None;
+    }
+    if reason.contains("retire_pending=true") {
+        return None;
+    }
+    if reason == "[publisher] publisher_not_named" {
+        return (!retry_due).then(|| format!("prior refusal: {reason}"));
+    }
+    if medium.is_some_and(|value| value.eq_ignore_ascii_case("publisher")) {
+        return None;
+    }
+    let medium_gate = reason.starts_with("[medium_music]") || reason.starts_with("[medium_group]");
+    if !medium_gate {
+        return None;
+    }
+    let Some(medium) = medium else {
+        return (!retry_due).then(|| format!("prior medium-gate rejection: {reason}"));
+    };
+    if groups.is_open_medium(medium) {
+        return None;
+    }
+    Some(format!("prior medium-gate rejection: {reason}"))
 }
 
 /// The skip reason of a body with a channel and no `podcast:medium` that
@@ -68,14 +100,12 @@ pub(crate) fn prior_medium_gate_skip(
 pub(crate) const UNPARSED_NO_MEDIUM_SKIP_REASON: &str =
     "no podcast:medium in a body that does not parse";
 
-/// Gives `true` for a medium of the index: `music`, `publisher` or `musicL`,
-/// with no regard to letter case. This is the set of the node medium gate
-/// (`stophammer` ADR 0060 §5), so a skip store must not treat a `musicL`
-/// feed as a known non-music medium.
-pub(crate) fn is_index_medium(raw_medium: &str) -> bool {
-    raw_medium.eq_ignore_ascii_case("music")
-        || raw_medium.eq_ignore_ascii_case("publisher")
-        || raw_medium.eq_ignore_ascii_case("musicL")
+/// Gives `true` for a medium that the crawler selects: `publisher`, or a
+/// medium of a group with the admission `open` (`stophammer` ADR 0110 §9.2).
+/// Letter case has no effect. A node with no `mediums` field gives `music`,
+/// `musicL` and `publisher`.
+pub(crate) fn is_index_medium(raw_medium: &str, groups: &NodeMediums) -> bool {
+    groups.selects_medium(raw_medium)
 }
 
 /// Gives `true` when a recorded outcome is a parse error for a channel with
@@ -141,7 +171,18 @@ impl FeedSkipDb {
     /// [`REPEATED_FAILURE_SKIP_DAYS`] ago.
     /// Returns `Some(reason)` if the feed should be skipped, `None` to proceed.
     /// When `ttl_days` is set, entries older than that are ignored (re-evaluated).
+    #[cfg(test)]
     pub fn should_skip(&self, feed_url: &str, ttl_days: Option<u64>) -> Option<String> {
+        self.should_skip_for_groups(feed_url, ttl_days, &NodeMediums::default_node())
+    }
+
+    /// This method uses the node groups to select feeds that the crawler skips.
+    pub(crate) fn should_skip_for_groups(
+        &self,
+        feed_url: &str,
+        ttl_days: Option<u64>,
+        groups: &NodeMediums,
+    ) -> Option<String> {
         let row: Option<SkipLookupRow> = self
             .conn
             .query_row(
@@ -172,12 +213,21 @@ impl FeedSkipDb {
         // HTTP 200 with a medium outside the index (`stophammer` ADR 0060 §5)
         if http_status == Some(200)
             && let Some(ref m) = medium
-            && !is_index_medium(m)
+            && !is_index_medium(m, groups)
+            && !reason
+                .as_deref()
+                .is_some_and(|value| value.starts_with("ingest http 413"))
         {
             return Some(format!("known non-music medium: {m}"));
         }
 
-        if let Some(skip) = prior_medium_gate_skip(&outcome, reason.as_deref(), medium.as_deref()) {
+        if let Some(skip) = prior_medium_gate_skip(
+            &outcome,
+            reason.as_deref(),
+            medium.as_deref(),
+            groups,
+            unix_now().saturating_sub(last_seen_at),
+        ) {
             return Some(skip);
         }
 
@@ -192,7 +242,7 @@ impl FeedSkipDb {
         // A failure that repeats waits for REPEATED_FAILURE_SKIP_DAYS
         if http_status == Some(200)
             && unix_now().saturating_sub(last_seen_at) <= REPEATED_FAILURE_SKIP_DAYS * 86_400
-            && let Some(skip) = repeated_failure(&outcome, reason.as_deref(), medium.as_deref())
+            && let Some(skip) = repeated_failure(&outcome, reason.as_deref())
         {
             return Some(skip);
         }
@@ -376,10 +426,11 @@ mod tests {
                     feed_url, fetch_http_status, raw_medium, fetch_outcome,
                     outcome_reason, parsed_feed_guid, source_mode,
                     first_seen_at, last_seen_at, seen_count
-                ) VALUES (?1, 200, NULL, 'skipped_known_irrelevant', ?2, NULL, 'import', 1, 2, 2)",
+                ) VALUES (?1, 200, NULL, 'skipped_known_irrelevant', ?2, NULL, 'import', ?3, ?3, 2)",
                 params![
                     "https://example.com/feed.xml",
-                    "[medium_music] podcast:medium absent — must be 'music', 'publisher', or 'musicL'"
+                    "[medium_music] podcast:medium absent — must be 'music', 'publisher', or 'musicL'",
+                    unix_now()
                 ],
             )
             .expect("seed prior skipped row");
@@ -512,17 +563,36 @@ mod tests {
     }
 
     #[test]
-    fn is_index_medium_gives_the_node_medium_gate() {
-        // `stophammer` ADR 0060 §5.
-        for medium in ["music", "MUSIC", "publisher", "musicL", "musicl"] {
-            assert!(is_index_medium(medium), "{medium} is a medium of the index");
-        }
-        for medium in ["podcast", "video", ""] {
+    fn a_node_with_no_groups_selects_music() {
+        let groups = NodeMediums::default_node();
+        for medium in ["music", "musicL", "publisher"] {
             assert!(
-                !is_index_medium(medium),
-                "{medium} is not a medium of the index"
+                is_index_medium(medium, &groups),
+                "{medium} must be selected"
             );
         }
+        assert!(!is_index_medium("podcast", &groups));
+    }
+
+    #[test]
+    fn the_selection_follows_the_groups() {
+        use stophammer_parser::medium_group::{Admission, NodeMedium};
+        let groups = NodeMediums::from_entries(vec![
+            NodeMedium {
+                group: "music".into(),
+                admission: Admission::Open,
+            },
+            NodeMedium {
+                group: "podcast".into(),
+                admission: Admission::Open,
+            },
+        ]);
+        assert!(is_index_medium("podcast", &groups));
+        let list = NodeMediums::from_entries(vec![NodeMedium {
+            group: "podcast".into(),
+            admission: Admission::List,
+        }]);
+        assert!(!is_index_medium("podcast", &list));
     }
 
     #[test]
@@ -581,12 +651,12 @@ mod tests {
     }
 
     #[test]
-    fn node_413_with_no_medium_skips_for_seven_days() {
+    fn a_413_skips_each_feed() {
         let db = FeedSkipDb::open(&temp_db());
         let url = "https://example.com/big.xml";
         db.record_outcome(
             url,
-            &report_with(node_413(), Some(200), None, None),
+            &report_with(node_413(), Some(200), Some("podcast"), None),
             "gossip",
         );
 
@@ -598,7 +668,56 @@ mod tests {
     }
 
     #[test]
-    fn node_413_with_a_medium_does_not_skip() {
+    fn the_prior_refusal_skips() {
+        use stophammer_parser::medium_group::{Admission, NodeMedium};
+        let groups = NodeMediums::from_entries(vec![NodeMedium {
+            group: "music".into(),
+            admission: Admission::Open,
+        }]);
+        let new = 0;
+        let old = (PRIOR_REFUSAL_RETRY_DAYS + 1) * 86_400;
+        let skip = |reason: &str, medium: Option<&str>, age: i64| {
+            prior_medium_gate_skip("rejected", Some(reason), medium, &groups, age)
+        };
+
+        assert_eq!(
+            skip("[medium_group] closed", Some("music"), new),
+            None,
+            "a refusal for a medium of an open group causes no skip"
+        );
+        assert!(
+            skip("[medium_music] closed", Some("podcast"), old).is_some(),
+            "a refusal for a medium of no open group skips with no time limit"
+        );
+        assert!(
+            skip("[medium_group] closed", Some("podcast"), new).is_some(),
+            "the prefix [medium_group] reads as [medium_music]"
+        );
+        assert!(skip("[publisher] publisher_not_named", Some("publisher"), new).is_some());
+        assert_eq!(
+            skip("[publisher] publisher_not_named", Some("publisher"), old),
+            None,
+            "publisher_not_named skips for 30 days only"
+        );
+        assert!(skip("[medium_group] absent", None, new).is_some());
+        assert_eq!(
+            skip("[medium_group] absent", None, old),
+            None,
+            "a refusal of a feed with no medium skips for 30 days only"
+        );
+        assert_eq!(
+            skip(
+                "[medium_group] closed [retire_pending=true]",
+                Some("podcast"),
+                new
+            ),
+            None,
+            "a pending retirement must not add a feed skip"
+        );
+    }
+
+    #[test]
+    fn node_413_with_a_medium_skips_for_seven_days() {
         let db = FeedSkipDb::open(&temp_db());
         let url = "https://example.com/big-music.xml";
         db.record_outcome(
@@ -606,10 +725,9 @@ mod tests {
             &report_with(node_413(), Some(200), Some("music"), None),
             "gossip",
         );
-        assert_eq!(
-            db.should_skip(url, None),
-            None,
-            "a music feed is never skipped"
+        assert!(
+            db.should_skip(url, None).is_some(),
+            "the 413 must skip a feed with a medium"
         );
     }
 

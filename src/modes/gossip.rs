@@ -121,10 +121,16 @@ struct ArchiveCursor {
 
 struct ProgressStore {
     conn: Connection,
+    groups: crate::node_mediums::NodeMediums,
 }
 
 impl ProgressStore {
+    #[cfg(test)]
     fn open(path: &str) -> Self {
+        Self::open_with_groups(path, crate::node_mediums::NodeMediums::default_node())
+    }
+
+    fn open_with_groups(path: &str, groups: crate::node_mediums::NodeMediums) -> Self {
         if let Some(parent) = std::path::Path::new(path).parent()
             && !parent.as_os_str().is_empty()
         {
@@ -159,7 +165,7 @@ impl ProgressStore {
         )
         .expect("failed to create gossip state tables");
 
-        ProgressStore { conn }
+        ProgressStore { conn, groups }
     }
 
     fn get_last_timestamp(&self) -> Option<u64> {
@@ -343,14 +349,28 @@ impl ProgressStore {
         // (`stophammer` ADR 0060 §5).
         if http_status == Some(200)
             && let Some(ref m) = medium
-            && !is_index_medium(m)
+            && !is_index_medium(m, &self.groups)
         {
             return Some(format!("known non-music medium: {m}"));
         }
 
         // Skip if medium-gate rejection (includes absent podcast:medium),
         // except for a publisher feed (`stophammer` ADR 0101 §4).
-        prior_medium_gate_skip(&outcome, reason.as_deref(), medium.as_deref())
+        let age_secs = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap_or(i64::MAX)
+        .saturating_sub(last_attempted);
+        prior_medium_gate_skip(
+            &outcome,
+            reason.as_deref(),
+            medium.as_deref(),
+            &self.groups,
+            age_secs,
+        )
     }
 }
 
@@ -470,8 +490,14 @@ async fn process_notification_urls(
         counters.urls_seen += 1;
 
         if skip_known_non_music {
+            let groups = progress.lock().unwrap().groups.clone();
             // Check shared cross-mode skip DB first
-            if let Some(reason) = skip_db.lock().unwrap().should_skip(url, skip_ttl_days) {
+            if let Some(reason) =
+                skip_db
+                    .lock()
+                    .unwrap()
+                    .should_skip_for_groups(url, skip_ttl_days, &groups)
+            {
                 counters.urls_feed_memory_skipped += 1;
                 if !quiet {
                     eprintln!("  skipped (shared: {reason}): {url}");
@@ -568,9 +594,12 @@ async fn process_notification_urls(
                             .as_secs();
                         let fetched_at_i64 =
                             i64::try_from(fetched_at).expect("unix timestamp fits i64");
-                        if let Some(audit_row) =
-                            build_audit_row_from_url(&url, &report, fetched_at_i64)
-                        {
+                        if let Some(audit_row) = build_audit_row_from_url(
+                            &url,
+                            &report,
+                            fetched_at_i64,
+                            &progress.lock().unwrap().groups,
+                        ) {
                             enqueue_import_audit(tx, audit_row);
                         }
                     }
@@ -672,13 +701,14 @@ fn spawn_follow_fetches<'a>(
     quiet: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
+        let read_skip = follow_reads_skip(level, skip_known_non_music);
         for follow_url in follow {
             let launch = should_launch_follow_url(
                 &follow_url,
                 dedup,
                 skip_db,
                 progress,
-                skip_known_non_music,
+                read_skip,
                 skip_ttl_days,
                 quiet,
             )
@@ -737,6 +767,17 @@ fn spawn_follow_fetches<'a>(
 /// Decides whether a follow URL should be fetched (ADR 0049 §2, `stophammer`
 /// repository).
 ///
+/// Gives `true` when a follow URL at `level` reads the skip stores.
+///
+/// A follow from the publisher reference of a music feed does not read the
+/// skip (`stophammer` ADR 0110 §9.4). A new music feed can name a publisher
+/// feed that the node refused before. A notification of a publisher feed
+/// also gives its listed feeds at this level, so those follows also do not
+/// read the skip.
+fn follow_reads_skip(level: FollowLevel, skip_known_non_music: bool) -> bool {
+    skip_known_non_music && level != FollowLevel::Publisher
+}
+
 /// Applies the same dedup and skip checks that a notification URL gets in
 /// [`process_notification_urls`]: the dedup store, the shared cross-mode
 /// skip database, and the mode-specific feed memory. Gives `false`, and
@@ -756,7 +797,13 @@ async fn should_launch_follow_url(
     }
 
     if skip_known_non_music {
-        if let Some(reason) = skip_db.lock().unwrap().should_skip(url, skip_ttl_days) {
+        let groups = progress.lock().unwrap().groups.clone();
+        if let Some(reason) =
+            skip_db
+                .lock()
+                .unwrap()
+                .should_skip_for_groups(url, skip_ttl_days, &groups)
+        {
             if !quiet {
                 eprintln!("  skipped follow (shared: {reason}): {url}");
             }
@@ -1621,7 +1668,19 @@ pub async fn run(
     // follow fetch its own permit pool, the same permit count as `sem`.
     let follow_sem = Arc::new(Semaphore::new(concurrency));
     let dedup = Arc::new(Mutex::new(Dedup::new()));
-    let progress_store = ProgressStore::open(&state_path);
+    let info_client = reqwest::Client::new();
+    let origin = crate::modes::refresh::query_origin_from_ingest_url(&config.ingest_url)
+        .unwrap_or_else(|err| {
+            eprintln!("gossip: failed to locate node origin: {err}");
+            std::process::exit(1);
+        });
+    let node_mediums = crate::node_mediums::NodeMediums::read(&info_client, &origin)
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("gossip: failed to read node groups: {err}");
+            std::process::exit(1);
+        });
+    let progress_store = ProgressStore::open_with_groups(&state_path, node_mediums);
     let skip_db = Arc::new(std::sync::Mutex::new(crate::feed_skip::FeedSkipDb::open(
         &skip_db_path,
     )));
@@ -3300,5 +3359,12 @@ mod tests {
         let result = check_archive_continuity(&conn, &cursor);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("archive gap"));
+    }
+
+    #[test]
+    fn a_publisher_reference_follow_reads_no_skip() {
+        assert!(!super::follow_reads_skip(FollowLevel::Publisher, true));
+        assert!(super::follow_reads_skip(FollowLevel::Listed, true));
+        assert!(!super::follow_reads_skip(FollowLevel::Listed, false));
     }
 }

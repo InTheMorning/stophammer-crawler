@@ -2,11 +2,11 @@
 //! pipeline over it.
 //!
 //! ADR 0047 (in the `stophammer` repository) owns this decision. The corpus
-//! is `GET /v1/feeds/recent` on the node named by `INGEST_URL`, and nothing
-//! else. It never reads `feed_skip.db` or `import_feed_memory`: those
-//! record what the crawler attempted, not what the index holds. A corpus
-//! built from crawler-local records cannot promise completeness; a corpus
-//! read from the index can.
+//! is the open group feed lists and publisher feeds on the node named by
+//! `INGEST_URL`. It reads no `feed_skip.db` or `import_feed_memory` data.
+//! Those stores record what the crawler attempted, not what the index holds.
+//! A corpus from crawler-local records cannot promise completeness. A corpus
+//! from the index can.
 //!
 //! A page that fails stops the whole pass. [`run_corrective_pass`] never
 //! calls its pipeline callback with a partial corpus.
@@ -19,7 +19,7 @@ use crate::modes::batch;
 
 /// Default `INGEST_URL`, matching [`crate::crawl::CrawlConfig`].
 const DEFAULT_INGEST_URL: &str = "http://localhost:8008/ingest/feed";
-const FEEDS_RECENT_PATH: &str = "/v1/feeds/recent";
+const PUBLISHER_FEEDS_PATH: &str = "/node/publisher-feeds";
 /// stophammer ADR 0049 §8: the corrective pass reports the unresolved
 /// publisher back-links from this route, at the end of the pass.
 const PUBLISHER_LINKS_STATS_PATH: &str = "/v1/publisher-links/stats";
@@ -118,22 +118,25 @@ pub(crate) fn wait_after_429(retry_after: Option<&str>, attempt: u32) -> Option<
     Some(Duration::from_secs(secs))
 }
 
-/// Fetch one page of `GET /v1/feeds/recent` at `limit=100` across every
-/// medium, honoring the pagination cursor.
+/// Fetch one page of the feed list at `path`, at `limit=100`. A
+/// `feeds/recent` path also gets `medium=all`.
 ///
 /// A `429` makes the call wait and send the page again, at most 5 times
 /// (see [`wait_after_429`]). Each other status is final.
-pub(crate) async fn fetch_feeds_recent_page(
+async fn fetch_feeds_page(
     client: &reqwest::Client,
     origin: &str,
+    path: &str,
     cursor: Option<&str>,
 ) -> Result<FeedsRecentPage, String> {
     let mut attempt: u32 = 1;
     loop {
         let mut request = client
-            .get(format!("{origin}{FEEDS_RECENT_PATH}"))
-            .query(&[("limit", PAGE_LIMIT.to_string())])
-            .query(&[("medium", ALL_MEDIUMS)]);
+            .get(format!("{origin}{path}"))
+            .query(&[("limit", PAGE_LIMIT.to_string())]);
+        if path != PUBLISHER_FEEDS_PATH {
+            request = request.query(&[("medium", ALL_MEDIUMS)]);
+        }
         if let Some(cursor) = cursor {
             request = request.query(&[("cursor", cursor)]);
         }
@@ -141,7 +144,7 @@ pub(crate) async fn fetch_feeds_recent_page(
         let response = request
             .send()
             .await
-            .map_err(|err| format!("GET {FEEDS_RECENT_PATH} failed: {err}"))?;
+            .map_err(|err| format!("GET {path} failed: {err}"))?;
 
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -163,14 +166,36 @@ pub(crate) async fn fetch_feeds_recent_page(
         }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(format!("GET {FEEDS_RECENT_PATH} returned {status}: {body}"));
+            return Err(format!("GET {path} returned {status}: {body}"));
         }
 
         return response
             .json::<FeedsRecentPage>()
             .await
-            .map_err(|err| format!("GET {FEEDS_RECENT_PATH} returned an unreadable body: {err}"));
+            .map_err(|err| format!("GET {path} returned an unreadable body: {err}"));
     }
+}
+
+/// Read each open group and publisher feed from the node.
+pub(crate) async fn fetch_node_feeds(
+    client: &reqwest::Client,
+    origin: &str,
+    groups: &crate::node_mediums::NodeMediums,
+) -> Result<Vec<FeedsRecentItem>, String> {
+    let mut feeds = Vec::new();
+    for group in groups.open_groups() {
+        let path = crate::node_mediums::NodeMediums::feeds_recent_path(group);
+        let mut fetch_page = |cursor: Option<String>| {
+            let path = path.clone();
+            async move { fetch_feeds_page(client, origin, &path, cursor.as_deref()).await }
+        };
+        feeds.extend(collect_feeds(&mut fetch_page).await?);
+    }
+    let mut fetch_page = |cursor: Option<String>| async move {
+        fetch_feeds_page(client, origin, PUBLISHER_FEEDS_PATH, cursor.as_deref()).await
+    };
+    feeds.extend(collect_feeds(&mut fetch_page).await?);
+    Ok(feeds)
 }
 
 /// Decode the body of `GET /v1/publisher-links/stats` into the printed
@@ -250,9 +275,7 @@ where
         }
 
         let Some(next_cursor) = page.pagination.cursor else {
-            return Err(format!(
-                "{FEEDS_RECENT_PATH} reported has_more=true but returned no cursor"
-            ));
+            return Err("feed list reported has_more=true but returned no cursor".to_string());
         };
         cursor = Some(next_cursor);
     }
@@ -260,32 +283,17 @@ where
     Ok(feeds)
 }
 
-/// Page through `fetch_page` and collect every `feed_url`. It has the
-/// behavior of [`collect_feeds`].
-async fn collect_feed_urls<F, Fut>(fetch_page: &mut F) -> Result<Vec<String>, String>
-where
-    F: FnMut(Option<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<FeedsRecentPage, String>>,
-{
-    let feeds = collect_feeds(fetch_page).await?;
-    Ok(feeds.into_iter().map(|item| item.feed_url).collect())
-}
-
-/// Page the corpus through `fetch_page`, then hand it to `run_pipeline`.
+/// Wait for the full corpus from `collect`, then hand it to `run_pipeline`.
 /// A failed page returns `Err` and never calls `run_pipeline`. An empty
 /// corpus reports zero and never calls `run_pipeline` either, so a pass
 /// over an empty index performs no feed fetch.
-async fn run_corrective_pass<F, Fut, P, PFut>(
-    mut fetch_page: F,
-    run_pipeline: P,
-) -> Result<(), String>
+async fn run_corrective_pass<C, P, PFut>(collect: C, run_pipeline: P) -> Result<(), String>
 where
-    F: FnMut(Option<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<FeedsRecentPage, String>>,
+    C: std::future::Future<Output = Result<Vec<String>, String>>,
     P: FnOnce(Vec<String>) -> PFut,
     PFut: std::future::Future<Output = ()>,
 {
-    let urls = collect_feed_urls(&mut fetch_page).await?;
+    let urls = collect.await?;
     eprintln!("refresh: corpus is {} feeds", urls.len());
 
     if urls.is_empty() {
@@ -297,7 +305,8 @@ where
     Ok(())
 }
 
-/// Read the node's feed list from `GET /v1/feeds/recent`, then run the
+/// Read the feed list of each open group and `GET /node/publisher-feeds`
+/// (`stophammer` ADR 0110 §9.3), then run the
 /// existing crawl pipeline over it through [`batch::run_urls`]. This is the
 /// `refresh` mode entry point.
 ///
@@ -321,21 +330,27 @@ pub async fn run(
         }
     };
 
-    eprintln!("refresh: reading feed list from {origin}{FEEDS_RECENT_PATH}");
-
     let client = reqwest::Client::builder()
         .user_agent(crate::crawl::DEFAULT_USER_AGENT)
         .build()
         .expect("failed to build refresh HTTP client");
-    let link_stats_client = client.clone();
-    let link_stats_origin = origin.clone();
-    let fetch_page = move |cursor: Option<String>| {
-        let client = client.clone();
-        let origin = origin.clone();
-        async move { fetch_feeds_recent_page(&client, &origin, cursor.as_deref()).await }
+    let node_mediums = match crate::node_mediums::NodeMediums::read(&client, &origin).await {
+        Ok(mediums) => mediums,
+        Err(err) => {
+            eprintln!("refresh: failed to read node groups: {err}");
+            std::process::exit(1);
+        }
     };
-
-    let run_pipeline = move |urls: Vec<String>| {
+    let open_groups: Vec<_> = node_mediums
+        .open_groups()
+        .map(stophammer_parser::medium_group::MediumGroup::name)
+        .collect();
+    eprintln!("refresh: reading open groups: {}", open_groups.join(","));
+    let collect = async {
+        let feeds = fetch_node_feeds(&client, &origin, &node_mediums).await?;
+        Ok(feeds.into_iter().map(|feed| feed.feed_url).collect())
+    };
+    let run_pipeline = |urls: Vec<String>| {
         batch::run_urls(
             urls,
             concurrency,
@@ -346,13 +361,12 @@ pub async fn run(
             revalidate,
         )
     };
-
-    if let Err(err) = run_corrective_pass(fetch_page, run_pipeline).await {
+    if let Err(err) = run_corrective_pass(collect, run_pipeline).await {
         eprintln!("refresh: failed to read the node's feed list: {err}");
         std::process::exit(1);
     }
 
-    report_publisher_link_stats(&link_stats_client, &link_stats_origin).await;
+    report_publisher_link_stats(&client, &origin).await;
 }
 
 #[cfg(test)]
@@ -361,10 +375,21 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        FeedsRecentItem, FeedsRecentPage, FeedsRecentPagination, collect_feeds,
-        fetch_feeds_recent_page, format_link_stats, query_origin_from_ingest_url,
-        run_corrective_pass, wait_after_429,
+        FeedsRecentItem, FeedsRecentPage, FeedsRecentPagination, collect_feeds, fetch_feeds_page,
+        fetch_node_feeds, format_link_stats, query_origin_from_ingest_url, run_corrective_pass,
+        wait_after_429,
     };
+
+    /// Page through `fetch_page` and collect every `feed_url`, as
+    /// [`fetch_node_feeds`] does for one path.
+    async fn collect_feed_urls<F, Fut>(mut fetch_page: F) -> Result<Vec<String>, String>
+    where
+        F: FnMut(Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<FeedsRecentPage, String>>,
+    {
+        let feeds = collect_feeds(&mut fetch_page).await?;
+        Ok(feeds.into_iter().map(|item| item.feed_url).collect())
+    }
     use std::time::Duration;
 
     #[test]
@@ -478,7 +503,7 @@ mod tests {
             async move {}
         };
 
-        let result = run_corrective_pass(fetch_page, run_pipeline).await;
+        let result = run_corrective_pass(collect_feed_urls(fetch_page), run_pipeline).await;
 
         assert!(result.is_ok(), "a fully paged corpus must not error");
         assert_eq!(
@@ -527,7 +552,7 @@ mod tests {
             async move {}
         };
 
-        let result = run_corrective_pass(fetch_page, run_pipeline).await;
+        let result = run_corrective_pass(collect_feed_urls(fetch_page), run_pipeline).await;
 
         assert!(
             result.is_err(),
@@ -561,7 +586,7 @@ mod tests {
             async move {}
         };
 
-        let result = run_corrective_pass(fetch_page, run_pipeline).await;
+        let result = run_corrective_pass(collect_feed_urls(fetch_page), run_pipeline).await;
 
         assert!(result.is_ok(), "an empty corpus is not a failure");
         assert_eq!(
@@ -681,7 +706,7 @@ mod tests {
         ])
         .await;
 
-        let page = fetch_feeds_recent_page(&reqwest::Client::new(), &origin, None)
+        let page = fetch_feeds_page(&reqwest::Client::new(), &origin, "/v1/feeds/recent", None)
             .await
             .expect("the second answer is a page");
 
@@ -697,7 +722,7 @@ mod tests {
             .collect();
         let (origin, seen) = stub_node(answers).await;
 
-        let err = fetch_feeds_recent_page(&reqwest::Client::new(), &origin, None)
+        let err = fetch_feeds_page(&reqwest::Client::new(), &origin, "/v1/feeds/recent", None)
             .await
             .expect_err("no page after repeated 429 answers");
 
@@ -713,11 +738,86 @@ mod tests {
     async fn a_500_gives_an_error_at_once() {
         let (origin, seen) = stub_node(vec![answer("500 Internal Server Error", "", "{}")]).await;
 
-        let err = fetch_feeds_recent_page(&reqwest::Client::new(), &origin, None)
+        let err = fetch_feeds_page(&reqwest::Client::new(), &origin, "/v1/feeds/recent", None)
             .await
             .expect_err("a 500 is final");
 
         assert!(err.contains("500"), "error must name the status: {err}");
         assert_eq!(seen.load(Ordering::SeqCst), 1, "no retry after a 500");
+    }
+
+    #[tokio::test]
+    async fn refresh_reads_each_open_group() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stub listener binds");
+        let origin = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_for_server = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.expect("request connects");
+                let mut bytes = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).await.expect("request reads");
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..read]);
+                }
+                let request = String::from_utf8(bytes).expect("request is UTF-8");
+                requests_for_server
+                    .lock()
+                    .expect("request mutex is not poisoned")
+                    .push(request.lines().next().expect("request line").to_string());
+                let body = if request.starts_with("GET /node/info ") {
+                    r#"{"mediums":[{"group":"music","admission":"open"},{"group":"podcast","admission":"open"}]}"#
+                } else {
+                    ONE_FEED_BODY
+                };
+                let response = answer("200 OK", "", body);
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("response writes");
+            }
+        });
+        let client = reqwest::Client::new();
+        let groups = crate::node_mediums::NodeMediums::read(&client, &origin)
+            .await
+            .expect("node groups are readable");
+        let feeds = fetch_node_feeds(&reqwest::Client::new(), &origin, &groups)
+            .await
+            .expect("all open group feeds read");
+        server.await.expect("stub server finishes");
+        let requests = requests.lock().expect("request mutex is not poisoned");
+        assert_eq!(feeds.len(), 3, "each response adds its feed");
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("GET /node/info "))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("GET /v1/feeds/recent?"))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("/podcast/v1/feeds/recent?"))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("GET /node/publisher-feeds?limit=100 "))
+        );
     }
 }

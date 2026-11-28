@@ -5,6 +5,7 @@ mod feed_skip;
 mod fetch_guard;
 mod follow;
 mod modes;
+mod node_mediums;
 mod ping_window;
 mod podcastindex_api;
 mod pool;

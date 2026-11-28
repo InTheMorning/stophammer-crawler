@@ -15,10 +15,7 @@ use crate::crawl::{CrawlReport, DEFAULT_USER_AGENT};
 use crate::feed_skip::FeedSkipDb;
 use crate::modes::batch::{self, OutcomeSink, UrlPass};
 use crate::modes::import::{open_state_connection, set_import_progress_value};
-use crate::modes::refresh::{
-    FeedsRecentItem, collect_feeds, fetch_feeds_recent_page, ingest_url_from_env,
-    query_origin_from_ingest_url,
-};
+use crate::modes::refresh::{FeedsRecentItem, ingest_url_from_env, query_origin_from_ingest_url};
 use crate::podcastindex_api::{Credentials, MusicListRow, fetch_music_list};
 
 /// One feed that the node holds (ADR 0081 §4).
@@ -693,6 +690,9 @@ pub async fn run(options: PassOptions) {
         .user_agent(DEFAULT_USER_AGENT)
         .build()
         .expect("failed to build podcastindex HTTP client");
+    let node_mediums = crate::node_mediums::NodeMediums::read(&client, &origin)
+        .await
+        .unwrap_or_else(|err| fail(&err));
 
     let list_client = client.clone();
     let api_base = options.api_base.clone();
@@ -701,12 +701,8 @@ pub async fn run(options: PassOptions) {
     };
 
     let read_node = move || async move {
-        let mut fetch_page = |cursor: Option<String>| {
-            let client = client.clone();
-            let origin = origin.clone();
-            async move { fetch_feeds_recent_page(&client, &origin, cursor.as_deref()).await }
-        };
-        let feeds = collect_feeds(&mut fetch_page).await?;
+        let feeds =
+            crate::modes::refresh::fetch_node_feeds(&client, &origin, &node_mediums).await?;
         Ok(feeds.into_iter().map(NodeFeed::from).collect())
     };
 

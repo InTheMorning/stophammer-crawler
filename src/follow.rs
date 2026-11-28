@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use crate::node_mediums::NodeMediums;
 use stophammer_parser::types::IngestFeedData;
 
 /// The reason a feed was fetched (ADR 0049 §2, `stophammer` repository).
@@ -103,7 +104,15 @@ pub const MAX_FOLLOW_URLS_PER_LIST_FEED: usize = 1_000;
 /// (`stophammer` ADR 0054 §3, ADR 0060 §6.)
 #[must_use]
 pub fn follow_urls(feed: &IngestFeedData, fetched_url: &str) -> Vec<String> {
-    let mut urls = all_follow_urls(feed, fetched_url);
+    follow_urls_for_groups(feed, fetched_url, &NodeMediums::default_node())
+}
+
+fn follow_urls_for_groups(
+    feed: &IngestFeedData,
+    fetched_url: &str,
+    groups: &NodeMediums,
+) -> Vec<String> {
+    let mut urls = all_follow_urls(feed, fetched_url, groups);
 
     let is_list_feed = feed
         .raw_medium
@@ -150,7 +159,7 @@ fn cap_follow_urls(
 
 /// Gives every follow URL of `feed`, with no cap. [`follow_urls`] is the
 /// public entry point; it caps and logs what this function finds.
-fn all_follow_urls(feed: &IngestFeedData, fetched_url: &str) -> Vec<String> {
+fn all_follow_urls(feed: &IngestFeedData, fetched_url: &str, groups: &NodeMediums) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut urls = Vec::new();
 
@@ -165,13 +174,11 @@ fn all_follow_urls(feed: &IngestFeedData, fetched_url: &str) -> Vec<String> {
         for item in &feed.remote_items {
             let accepted = match item.medium.as_deref() {
                 Some(medium) if is_music_feed => medium.eq_ignore_ascii_case("publisher"),
-                Some(medium) if is_publisher_feed => {
-                    medium.eq_ignore_ascii_case("music") || medium.eq_ignore_ascii_case("musicL")
-                }
+                Some(medium) if is_publisher_feed => groups.is_open_medium(medium),
                 Some(medium) if list_feed => {
                     medium.eq_ignore_ascii_case("music") || item.publisher_reference
                 }
-                None => list_feed,
+                None => list_feed || is_publisher_feed,
                 Some(_) => false,
             };
             if !accepted {
@@ -220,7 +227,10 @@ fn is_followable_url(url: &str) -> bool {
 mod tests {
     use stophammer_parser::types::{IngestFeedData, IngestRemoteFeedRef, IngestTrackData};
 
-    use super::{FollowLevel, cap_follow_urls, follow_urls, follow_urls_at_level};
+    use super::{
+        FollowLevel, cap_follow_urls, follow_urls, follow_urls_at_level, follow_urls_for_groups,
+    };
+    use crate::node_mediums::NodeMediums;
 
     /// The URL these tests treat as the one the crawler fetched. None of
     /// the feeds these tests build declares this as its `new_feed_url`,
@@ -538,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_publisher_item_with_no_medium_is_not_followed() {
+    fn a_publisher_item_with_no_medium_is_followed() {
         let data = feed(
             Some("publisher"),
             vec![remote_item(0, None, Some("https://a.example/feed.xml"))],
@@ -546,8 +556,8 @@ mod tests {
 
         assert_eq!(
             follow_urls(&data, FETCHED_URL),
-            Vec::<String>::new(),
-            "a remote item with no medium is not a listed album and must not be followed"
+            vec!["https://a.example/feed.xml".to_string()],
+            "a publisher item with no medium must be followed"
         );
     }
 
@@ -817,6 +827,21 @@ mod tests {
             follow_urls_at_level(&data, FollowLevel::Listed, FETCHED_URL),
             Vec::<String>::new(),
             "FollowLevel::Listed must always give nothing, so the walk stops at one level (ADR 0049 §2 step 3)"
+        );
+    }
+
+    #[test]
+    fn a_publisher_follows_the_open_groups() {
+        let data = feed(
+            Some("publisher"),
+            vec![
+                remote_item(0, None, Some("https://none.example/feed.xml")),
+                remote_item(1, Some("video"), Some("https://video.example/feed.xml")),
+            ],
+        );
+        assert_eq!(
+            follow_urls_for_groups(&data, FETCHED_URL, &NodeMediums::default_node()),
+            vec!["https://none.example/feed.xml".to_string()]
         );
     }
 }

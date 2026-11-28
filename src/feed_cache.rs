@@ -125,11 +125,14 @@ impl FeedCacheDb {
                 node_answer    TEXT,
                 node_reason    TEXT,
                 answered_at    INTEGER
-            ) STRICT",
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS feed_cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;",
         )
         .expect("failed to create feed_cache table");
 
-        Self { conn }
+        let db = Self { conn };
+        db.clear_rejected_answers_once();
+        db
     }
 
     /// Read the cached row for `url`, with the body decompressed.
@@ -271,6 +274,20 @@ impl FeedCacheDb {
             eprintln!("feed_cache: WARNING: failed to clear node answer for {url}: {e}");
         }
     }
+
+    fn clear_rejected_answers_once(&self) {
+        let result = self.conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE feed_cache SET node_answer=NULL, node_reason=NULL, answered_at=NULL
+               WHERE node_answer='rejected'
+                 AND NOT EXISTS (SELECT 1 FROM feed_cache_meta WHERE key='adr0110_rejected_cleared');
+             INSERT OR IGNORE INTO feed_cache_meta(key,value) VALUES ('adr0110_rejected_cleared','1');
+             COMMIT;"
+        );
+        if let Err(error) = result {
+            eprintln!("feed_cache: WARNING: failed to clear rejected answers: {error}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -305,6 +322,32 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM feed_cache", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn the_first_start_clears_rejected_answers() {
+        let path = temp_db();
+        let url = "https://example.com/feed.xml";
+        {
+            let db = FeedCacheDb::open(&path);
+            db.put(url, &sample_entry("body"));
+            db.record_node_answer(url, "rejected", Some("old refusal"), 1);
+            db.conn
+                .execute(
+                    "DELETE FROM feed_cache_meta WHERE key='adr0110_rejected_cleared'",
+                    [],
+                )
+                .unwrap();
+        }
+        let db = FeedCacheDb::open(&path);
+        assert_eq!(db.get(url).unwrap().node_answer, None);
+        db.record_node_answer(url, "rejected", Some("new refusal"), 2);
+        drop(db);
+        let db = FeedCacheDb::open(&path);
+        assert_eq!(
+            db.get(url).unwrap().node_answer.as_deref(),
+            Some("rejected")
+        );
     }
 
     #[test]

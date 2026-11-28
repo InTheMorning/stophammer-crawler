@@ -463,6 +463,8 @@ struct IngestResponse {
     reason: Option<String>,
     #[serde(default)]
     warnings: Option<Vec<String>>,
+    #[serde(default)]
+    retire_pending: Option<bool>,
 }
 
 /// A feed body that the parser does not accept (`stophammer` ADR 0074 §3a).
@@ -771,6 +773,11 @@ async fn post_ingest_payload(
         if reason == "no_change" {
             CrawlOutcome::NoChange
         } else {
+            let reason = if parsed.retire_pending == Some(true) {
+                format!("{reason} [retire_pending=true]")
+            } else {
+                reason
+            };
             CrawlOutcome::Rejected { reason, warnings }
         }
     }
@@ -956,6 +963,16 @@ fn plan_after_response(status: u16, cached: Option<&CachedFeed>, force: bool) ->
         return FetchAction::IngestKept;
     }
 
+    if cached.node_answer.as_deref() == Some("rejected")
+        && (cached.node_reason.as_deref() == Some("[publisher] publisher_not_named")
+            || cached
+                .node_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("retire_pending=true")))
+    {
+        return FetchAction::IngestKept;
+    }
+
     match cached.node_answer.as_deref() {
         Some("accepted" | "no_change" | "rejected" | "parse_error") => FetchAction::SkipIngest,
         // A null answer, or `ingest_error`, means the node does not yet
@@ -977,12 +994,13 @@ fn followed_permanent_redirect(redirects: &[RedirectHop]) -> bool {
 /// change with no changed body (`stophammer` ADR 0051 §5, ADR 0053 §1). The
 /// crawler must not cache one of these as the node's answer, so a later
 /// `304` submits the kept body again and the new decision takes effect.
-const UNCACHED_NODE_REASONS: [&str; 5] = [
+const UNCACHED_NODE_REASONS: [&str; 6] = [
     "source_conflict",
     "record_conflict",
     "guid_change_pending",
     "blocked",
     "stale_submission",
+    "[publisher] publisher_not_named",
 ];
 
 /// Returns `true` when `outcome` is a rejection for one of the reasons in
@@ -991,7 +1009,10 @@ const UNCACHED_NODE_REASONS: [&str; 5] = [
 fn is_uncached_node_answer(outcome: &CrawlOutcome) -> bool {
     matches!(
         outcome,
-        CrawlOutcome::Rejected { reason, .. } if UNCACHED_NODE_REASONS.contains(&reason.as_str())
+        CrawlOutcome::Rejected { reason, .. }
+            if UNCACHED_NODE_REASONS.iter().any(|uncached| {
+                reason == uncached || reason.starts_with(&format!("{uncached} "))
+            })
     )
 }
 
@@ -1694,6 +1715,21 @@ pub(crate) mod tests {
         assert_eq!(
             plan_after_response(304, Some(&cached), false),
             FetchAction::SkipIngest
+        );
+    }
+
+    #[test]
+    fn a_pending_retire_sends_the_body_again() {
+        let mut cached = cached_with_answer(Some("rejected"));
+        cached.node_reason = Some("[medium_group] closed [retire_pending=true]".to_string());
+        assert_eq!(
+            plan_after_response(304, Some(&cached), false),
+            FetchAction::IngestKept
+        );
+        cached.node_reason = Some("[publisher] publisher_not_named".to_string());
+        assert_eq!(
+            plan_after_response(304, Some(&cached), false),
+            FetchAction::IngestKept
         );
     }
 
