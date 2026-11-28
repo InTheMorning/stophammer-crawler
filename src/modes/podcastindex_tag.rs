@@ -2,8 +2,8 @@
 //! and write its rows as NDJSON.
 //!
 //! The mode sends one request at a time and waits between the requests. It
-//! stops at the first error, also at a `429`. It fetches no feed and sends
-//! nothing to the node.
+//! stops at the first error, also at a `429`, and it writes the rows that it
+//! has. It fetches no feed and sends nothing to the node.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -42,22 +42,37 @@ pub struct TagListResult {
     pub pages_with_rows: usize,
     /// The `total` value of the first page, when the API gave one.
     pub api_total: Option<i64>,
+    /// The error that stopped the run. `None` when a page with no rows ended
+    /// the run. The rows before the error stay in `rows`.
+    pub stop_error: Option<String>,
+}
+
+/// Give the `start_at` value of the next request after a page with rows.
+///
+/// The value is `nextStartAt` when it is larger than `start_at`. Otherwise
+/// it is the largest feed ID of the page plus 1, because `PodcastIndex` can
+/// give a `nextStartAt` that does not increase. `None` when neither value is
+/// larger than `start_at`.
+fn next_start(start_at: i64, next_start_at: Option<i64>, rows: &[TagListRow]) -> Option<i64> {
+    if let Some(next) = next_start_at.filter(|next| *next > start_at) {
+        return Some(next);
+    }
+    rows.iter()
+        .map(|row| row.id.saturating_add(1))
+        .max()
+        .filter(|next| *next > start_at)
 }
 
 /// Read each page from `start_at=1` until a page has no rows.
 ///
-/// A page with rows and no `nextStartAt` also ends the run. The run stops with
-/// an error when `nextStartAt` does not increase, or after `max_requests`
-/// requests.
-///
-/// # Errors
-///
-/// Returns the error text of the first failed request, or of a stop.
+/// The run stops with an error after the first failed request, when no next
+/// `start_at` is larger than the last one, or after `max_requests` requests.
+/// The result keeps the rows of each page before the error.
 pub async fn collect_tag_list<F, Fut>(
     mut fetch_page: F,
     page_delay: Duration,
     max_requests: usize,
-) -> Result<TagListResult, String>
+) -> TagListResult
 where
     F: FnMut(i64) -> Fut,
     Fut: Future<Output = Result<TagListPage, String>>,
@@ -67,36 +82,51 @@ where
         requests: 0,
         pages_with_rows: 0,
         api_total: None,
+        stop_error: None,
     };
     let mut start_at = 1_i64;
     loop {
         if result.requests == max_requests {
-            return Err(format!("stopped after {max_requests} requests"));
+            result.stop_error = Some(format!("stopped after {max_requests} requests"));
+            return result;
         }
         if result.requests > 0 && !page_delay.is_zero() {
             tokio::time::sleep(page_delay).await;
         }
-        let page = fetch_page(start_at)
-            .await
-            .map_err(|e| format!("page at start_at={start_at}: {e}"))?;
+        let page = fetch_page(start_at).await;
         result.requests += 1;
+        let page = match page {
+            Ok(page) => page,
+            Err(e) => {
+                result.stop_error = Some(format!("page at start_at={start_at}: {e}"));
+                return result;
+            }
+        };
         if result.requests == 1 {
             result.api_total = page.total;
         }
         if page.rows.is_empty() {
-            return Ok(result);
+            return result;
         }
         result.pages_with_rows += 1;
+        let next = next_start(start_at, page.next_start_at, &page.rows);
+        let api_next = page
+            .next_start_at
+            .map_or_else(|| "none".to_string(), |n| n.to_string());
         result.rows.extend(page.rows);
-        match page.next_start_at {
-            None => return Ok(result),
-            Some(next) if next <= start_at => {
-                return Err(format!(
-                    "nextStartAt {next} does not increase after start_at={start_at}"
-                ));
-            }
-            Some(next) => start_at = next,
+        let Some(next) = next else {
+            result.stop_error = Some(format!(
+                "no next start_at is larger than {start_at} (nextStartAt {api_next})"
+            ));
+            return result;
+        };
+        if page.next_start_at != Some(next) {
+            eprintln!(
+                "podcastindex-tag: nextStartAt {api_next} after start_at={start_at}; \
+                 the next request uses start_at={next}, the largest feed ID plus 1"
+            );
         }
+        start_at = next;
     }
 }
 
@@ -137,9 +167,9 @@ pub async fn run(options: TagOptions) {
         Duration::from_millis(options.page_delay_ms),
         options.max_requests,
     )
-    .await
-    .unwrap_or_else(|err| fail(&err));
+    .await;
 
+    // Write the rows also when an error stopped the run.
     let mut file = std::io::BufWriter::new(
         std::fs::File::create(&options.output)
             .unwrap_or_else(|e| fail(&format!("cannot create {}: {e}", options.output))),
@@ -167,6 +197,11 @@ pub async fn run(options: TagOptions) {
         None => println!("api total: not given"),
     }
     println!("output: {}", options.output);
+    if let Some(err) = &result.stop_error {
+        println!("complete: no");
+        fail(err);
+    }
+    println!("complete: yes");
 }
 
 #[cfg(test)]
@@ -184,11 +219,11 @@ mod tests {
         }
     }
 
-    fn page(ids: &[i64], next: Option<i64>) -> TagListPage {
+    fn page(ids: &[i64], next: Option<i64>, total: Option<i64>) -> TagListPage {
         TagListPage {
             rows: ids.iter().copied().map(row).collect(),
             next_start_at: next,
-            total: Some(3),
+            total,
         }
     }
 
@@ -196,7 +231,7 @@ mod tests {
     async fn run_pages(
         pages: Vec<Result<TagListPage, String>>,
         max_requests: usize,
-    ) -> (Result<TagListResult, String>, Vec<i64>) {
+    ) -> (TagListResult, Vec<i64>) {
         let pages = RefCell::new(pages.into_iter());
         let seen = RefCell::new(Vec::new());
         let result = collect_tag_list(
@@ -216,14 +251,14 @@ mod tests {
     async fn reads_until_a_page_has_no_rows() {
         let (result, seen) = run_pages(
             vec![
-                Ok(page(&[1, 2], Some(3))),
-                Ok(page(&[3], Some(4))),
-                Ok(page(&[], None)),
+                Ok(page(&[1, 2], Some(3), Some(3))),
+                Ok(page(&[3], Some(4), Some(3))),
+                Ok(page(&[], None, Some(3))),
             ],
             10,
         )
         .await;
-        let result = result.expect("the run ends");
+        assert_eq!(result.stop_error, None);
         assert_eq!(
             seen,
             vec![1, 3, 4],
@@ -235,42 +270,69 @@ mod tests {
         assert_eq!(result.api_total, Some(3));
     }
 
+    /// `PodcastIndex` gave `nextStartAt=1` and `total=null` for `start_at=1`
+    /// on 2026-11-28, with 612 feeds from ID 150842 to ID 8125803.
     #[tokio::test]
-    async fn a_page_with_no_next_start_ends_the_run() {
-        let (result, seen) = run_pages(vec![Ok(page(&[1], None))], 10).await;
-        assert_eq!(seen, vec![1]);
-        assert_eq!(result.expect("the run ends").rows.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_next_start_that_does_not_increase_stops_the_run() {
-        let (result, _) =
-            run_pages(vec![Ok(page(&[5], Some(7))), Ok(page(&[7], Some(7)))], 10).await;
-        let error = result.expect_err("no progress");
-        assert!(error.contains("does not increase"), "got: {error}");
-    }
-
-    #[tokio::test]
-    async fn the_first_error_stops_the_run_with_its_start() {
+    async fn a_next_start_equal_to_start_at_continues_after_the_largest_id() {
         let (result, seen) = run_pages(
             vec![
-                Ok(page(&[1], Some(2))),
+                Ok(page(&[150_842, 8_125_803, 400_000], Some(1), None)),
+                Ok(page(&[], Some(8_125_804), None)),
+            ],
+            10,
+        )
+        .await;
+        assert_eq!(result.stop_error, None, "an empty page ends the run");
+        assert_eq!(seen, vec![1, 8_125_804], "the largest feed ID plus 1");
+        assert_eq!(result.rows.len(), 3);
+        assert_eq!(result.api_total, None, "total=null does not stop the run");
+    }
+
+    #[tokio::test]
+    async fn a_missing_next_start_continues_after_the_largest_id() {
+        let (result, seen) = run_pages(
+            vec![Ok(page(&[4, 9], None, None)), Ok(page(&[], None, None))],
+            10,
+        )
+        .await;
+        assert_eq!(result.stop_error, None);
+        assert_eq!(seen, vec![1, 10]);
+    }
+
+    #[test]
+    fn next_start_is_none_when_no_value_is_larger() {
+        assert_eq!(next_start(10, Some(5), &[row(3)]), None);
+        assert_eq!(next_start(10, None, &[]), None);
+        assert_eq!(next_start(10, Some(12), &[row(30)]), Some(12));
+    }
+
+    #[tokio::test]
+    async fn the_first_error_stops_the_run_and_keeps_the_rows() {
+        let (result, seen) = run_pages(
+            vec![
+                Ok(page(&[1], Some(2), None)),
                 Err("tag list status 429: slow down".to_string()),
             ],
             10,
         )
         .await;
-        let error = result.expect_err("a 429 stops the run");
+        let error = result.stop_error.expect("a 429 stops the run");
         assert!(error.contains("start_at=2"), "got: {error}");
         assert!(error.contains("429"), "got: {error}");
         assert_eq!(seen, vec![1, 2], "no request after the error");
+        assert_eq!(result.requests, 2, "the failed request counts");
+        assert_eq!(result.rows.len(), 1, "the rows before the error stay");
     }
 
     #[tokio::test]
-    async fn the_request_limit_stops_the_run() {
-        let (result, _) =
-            run_pages(vec![Ok(page(&[1], Some(2))), Ok(page(&[2], Some(3)))], 2).await;
-        let error = result.expect_err("the limit stops the run");
+    async fn the_request_limit_stops_the_run_and_keeps_the_rows() {
+        let (result, _) = run_pages(
+            vec![Ok(page(&[1], Some(2), None)), Ok(page(&[2], Some(3), None))],
+            2,
+        )
+        .await;
+        let error = result.stop_error.expect("the limit stops the run");
         assert!(error.contains("after 2 requests"), "got: {error}");
+        assert_eq!(result.rows.len(), 2);
     }
 }

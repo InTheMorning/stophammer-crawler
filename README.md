@@ -246,8 +246,13 @@ one NDJSON row for each feed. Each row has `id`, `title`, `url` and
 nothing to the node.
 
 The mode sends one request at a time, and it waits between the requests. It
-stops at the first error, also at a `429`. It reads from `start_at=1` until a
-page has no feeds.
+reads from `start_at=1` until a page has no feeds. When `nextStartAt` is
+missing or is not larger than `start_at`, the next request starts at the
+largest feed ID of the page plus 1. The mode then writes a log line.
+PodcastIndex gave `nextStartAt=1` for `start_at=1` on 2026-11-28.
+
+The mode stops at the first error, also at a `429`. It then writes the rows
+that it has, writes `complete: no` and exits with status 1.
 
 ```bash
 PODCASTINDEX_API_KEY=key \
