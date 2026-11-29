@@ -1650,10 +1650,16 @@ pub async fn run(
 ) {
     let sse_url = sse_url.unwrap_or_else(|| GOSSIP_LISTENER_SSE_URL.to_string());
 
+    let discover_groups = crate::node_mediums::NodeMediums::discover_groups_from_env()
+        .unwrap_or_else(|err| {
+            eprintln!("gossip: {err}");
+            std::process::exit(1);
+        });
     let config = Arc::new(
         CrawlConfig::from_env_with_force(force)
             .with_revalidate(revalidate)
-            .with_report_gone(true),
+            .with_report_gone(true)
+            .with_discover_groups(discover_groups),
     );
     let client = Arc::new(create_async_client());
     let sem = Arc::new(Semaphore::new(concurrency));

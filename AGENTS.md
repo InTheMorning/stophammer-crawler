@@ -112,6 +112,8 @@ during a corrective pass.
   rule.
 - **The node owns the index.** Local SQLite holds progress and memory of
   attempts only.
+- `DISCOVER_GROUPS` controls new feeds in `gossip` and `import`. Its default
+  is `music`. Other modes do not read it (stophammer ADR 0114 §6).
 - Lints are `[lints.clippy] pedantic = "deny"` and nothing more.
 - Tests are inline `#[cfg(test)]` modules. There is no `tests/` directory.
 

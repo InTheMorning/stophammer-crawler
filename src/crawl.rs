@@ -5,6 +5,7 @@ use reqwest::header::{
     ACCEPT, ETAG, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION, RETRY_AFTER,
 };
 use sha2::{Digest, Sha256};
+use stophammer_parser::medium_group::{self, MediumGroup};
 use stophammer_parser::profile;
 use stophammer_parser::types::IngestFeedData;
 
@@ -61,6 +62,8 @@ pub struct CrawlConfig {
     /// set this. `import` and `ndjson` leave it `false`, because they fetch
     /// feeds the index does not hold.
     pub report_gone: bool,
+    /// Groups that gossip and import may discover without an existing node record.
+    pub discover_groups: Option<Vec<MediumGroup>>,
     /// Dedicated HTTP client for ingest POSTs, built with connection pooling
     /// disabled so stale keep-alive sockets never cause spurious failures.
     ingest_client: reqwest::Client,
@@ -80,6 +83,7 @@ impl CrawlConfig {
             revalidate: true,
             allow_private_targets: false,
             report_gone: false,
+            discover_groups: None,
             ingest_client: Self::build_ingest_client(ingest_timeout),
         }
     }
@@ -97,6 +101,7 @@ impl CrawlConfig {
             revalidate: true,
             allow_private_targets: false,
             report_gone: false,
+            discover_groups: None,
             ingest_client: Self::build_ingest_client(ingest_timeout),
         }
     }
@@ -114,6 +119,13 @@ impl CrawlConfig {
     #[must_use]
     pub fn with_report_gone(mut self, report_gone: bool) -> Self {
         self.report_gone = report_gone;
+        self
+    }
+
+    /// Enable the discovery check for the given groups.
+    #[must_use]
+    pub fn with_discover_groups(mut self, groups: Vec<MediumGroup>) -> Self {
+        self.discover_groups = Some(groups);
         self
     }
 
@@ -237,6 +249,7 @@ impl CrawlOutcome {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Accepted { .. } => "accepted",
+            Self::Rejected { reason, .. } if reason == "not_discovered" => "not_discovered",
             Self::Rejected { .. } => "rejected",
             Self::NoChange => "no_change",
             Self::FetchError { .. } => "fetch_error",
@@ -891,6 +904,26 @@ pub async fn ingest_cached_feed_report(
         }
     };
 
+    if let Some(groups) = &config.discover_groups
+        && let Some(medium) = feed_data.raw_medium.as_deref()
+        && let medium_group::MediumClass::Group(group) = medium_group::classify(Some(medium))
+        && !groups.contains(&group)
+        && !node_holds_feed(config, group, &feed_data.feed_guid).await
+    {
+        return build_crawl_report(
+            CrawlOutcome::Rejected {
+                reason: "not_discovered".to_string(),
+                warnings: Vec::new(),
+            },
+            Some(http_status),
+            Some(&feed_data),
+            Some(canonical_url.to_string()),
+            Some(content_hash),
+            Some(raw_xml.to_string()),
+            redirects.to_vec(),
+        );
+    }
+
     let outcome = post_ingest_payload(
         canonical_url,
         source_url,
@@ -911,6 +944,31 @@ pub async fn ingest_cached_feed_report(
         Some(raw_xml.to_string()),
         redirects.to_vec(),
     )
+}
+
+async fn node_holds_feed(config: &CrawlConfig, group: MediumGroup, guid: &str) -> bool {
+    let Ok(mut url) = reqwest::Url::parse(&config.ingest_url) else {
+        return false;
+    };
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    if let Ok(mut segments) = url.path_segments_mut() {
+        segments.pop_if_empty();
+        if group != MediumGroup::Music {
+            segments.push(group.name());
+        }
+        segments.push("v1").push("feeds").push(guid);
+    } else {
+        return false;
+    }
+    config
+        .ingest_client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == reqwest::StatusCode::OK)
 }
 
 /// Parse cached XML and POST it to `/ingest/feed`. Never panics.
@@ -1439,7 +1497,7 @@ pub(crate) mod tests {
         NODE_RATE_LIMIT_ATTEMPTS, NODE_RATE_LIMIT_MAX_WAIT_SECS, RedirectHop, body_preview,
         build_crawl_report, crawl_feed_report, fetch_following_redirects, format_http_fetch_error,
         format_ingest_http_error, if_none_match_value, is_retryable_http_status,
-        is_retryable_ingest_status, is_uncached_node_answer, node_rate_limit_wait,
+        is_retryable_ingest_status, is_uncached_node_answer, node_holds_feed, node_rate_limit_wait,
         normalize_rejection_reason, parse_feed_xml, parse_retry_after_secs, plan_after_response,
         post_ingest_payload,
     };
@@ -1450,6 +1508,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use stophammer_parser::medium_group::MediumGroup;
     use stophammer_parser::types::IngestFeedData;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
@@ -2096,6 +2155,112 @@ pub(crate) mod tests {
         config.ingest_url = ingest_url;
         config.allow_private_targets = true;
         config
+    }
+
+    #[tokio::test]
+    async fn discovery_query_sends_only_for_node_status_200() {
+        for (status, expected) in [
+            ("200 OK", true),
+            ("404 Not Found", false),
+            ("500 Internal Server Error", false),
+        ] {
+            let (node_addr, node_handle) =
+                spawn_stub(stub_response(&format!("HTTP/1.1 {status}"), &[], b"{}")).await;
+            let config = test_config(format!("http://{node_addr}/ingest/feed"));
+            assert_eq!(
+                node_holds_feed(&config, MediumGroup::Podcast, "test-guid").await,
+                expected
+            );
+            node_handle.await.expect("node stub task");
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_query_does_not_send_when_node_gives_no_answer() {
+        let (node_addr, node_handle) = spawn_stub(Vec::new()).await;
+        let config = test_config(format!("http://{node_addr}/ingest/feed"));
+        assert!(!node_holds_feed(&config, MediumGroup::Podcast, "test-guid").await);
+        node_handle.await.expect("node stub task");
+    }
+
+    /// A minimal `podcast` body for the discovery tests (ADR 0114 §6).
+    const PODCAST_BODY: &str = r#"<rss xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Show</title><podcast:guid>show-guid</podcast:guid><podcast:medium>podcast</podcast:medium></channel></rss>"#;
+
+    /// ADR 0114 §6.1: with the default `DISCOVER_GROUPS`, a `podcast` body
+    /// that the node does not hold gets `not_discovered` and no POST.
+    #[tokio::test]
+    async fn discovery_check_sends_no_podcast_that_the_node_does_not_hold() {
+        let (addr, handle) =
+            spawn_multi_stub(vec![stub_response("HTTP/1.1 404 Not Found", &[], b"{}")]).await;
+        let config = test_config(format!("http://{addr}/ingest/feed"))
+            .with_discover_groups(vec![MediumGroup::Music]);
+        let report = super::ingest_cached_feed_report(
+            "https://example.com/show.xml",
+            "https://example.com/show.xml",
+            200,
+            PODCAST_BODY,
+            None,
+            &config,
+            &[],
+        )
+        .await;
+        assert_eq!(report.outcome.label(), "not_discovered");
+        let requests = handle.await.expect("stub task");
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, vec!["GET"]);
+    }
+
+    /// ADR 0114 §6.1: a `podcast` body that the node holds goes to the node.
+    #[tokio::test]
+    async fn discovery_check_sends_a_podcast_that_the_node_holds() {
+        let (addr, handle) = spawn_multi_stub(vec![
+            stub_response("HTTP/1.1 200 OK", &[], b"{}"),
+            stub_response("HTTP/1.1 200 OK", &[], br#"{"accepted":true}"#),
+        ])
+        .await;
+        let config = test_config(format!("http://{addr}/ingest/feed"))
+            .with_discover_groups(vec![MediumGroup::Music]);
+        let report = super::ingest_cached_feed_report(
+            "https://example.com/show.xml",
+            "https://example.com/show.xml",
+            200,
+            PODCAST_BODY,
+            None,
+            &config,
+            &[],
+        )
+        .await;
+        assert_eq!(report.outcome.label(), "accepted");
+        let requests = handle.await.expect("stub task");
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, vec!["GET", "POST"]);
+    }
+
+    /// ADR 0114 §6.1: a `music` body goes to the node with no GUID request.
+    #[tokio::test]
+    async fn discovery_check_sends_a_music_body_with_no_guid_request() {
+        let (addr, handle) = spawn_multi_stub(vec![stub_response(
+            "HTTP/1.1 200 OK",
+            &[],
+            br#"{"accepted":true}"#,
+        )])
+        .await;
+        let config = test_config(format!("http://{addr}/ingest/feed"))
+            .with_discover_groups(vec![MediumGroup::Music]);
+        let report = super::ingest_cached_feed_report(
+            "https://example.com/album.xml",
+            "https://example.com/album.xml",
+            200,
+            KEPT_BODY,
+            None,
+            &config,
+            &[],
+        )
+        .await;
+        assert_eq!(report.outcome.label(), "accepted");
+        let requests = handle.await.expect("stub task");
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, vec!["POST"]);
     }
 
     /// A minimal feed that `parse_feed_xml` turns into `Some(..)`.

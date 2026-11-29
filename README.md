@@ -639,6 +639,9 @@ replay:
 - **`CONCURRENCY`** --
   Worker pool size.
   Default: `5` (feed/import/refresh) / `3` (gossip)
+- **`DISCOVER_GROUPS`** --
+  Groups that `gossip` and `import` can send without a node record.
+  Default: `music`. Set comma-separated group names.
 - **`HOST_DELAY_MS`** --
   Minimum distance between fetches to the same host. Feed and refresh modes
   always apply it. Gossip mode applies it to a follow fetch only (ADR 0049
@@ -683,7 +686,9 @@ subprocess spawning. Every mode feeds URLs into the same `crawl_feed()` function
    gives a fallback GUID. A body with no `<channel>`, no `<title>` or no
    `podcast:guid` is a parse error, and the crawler sends no ingest for it
    (`stophammer` ADR 0074 §3)
-4. **POST** the result as JSON to the stophammer `/ingest/feed` endpoint
+4. **Read** the node record for each group not named in `DISCOVER_GROUPS`.
+   Gossip and import do this before they send the feed. Other modes ignore it.
+5. **POST** the result as JSON to the stophammer `/ingest/feed` endpoint
 
 Concurrency is bounded by a tokio semaphore — crawl and import modes drain a
 fixed task list; gossip mode runs an unbounded stream with a permit-based cap.

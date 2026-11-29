@@ -13,6 +13,11 @@ struct NodeInfoResponse {
 pub(crate) struct NodeMediums(Vec<NodeMedium>);
 
 impl NodeMediums {
+    /// Parse the discovery groups, which default to `music`.
+    pub(crate) fn discover_groups_from_env() -> Result<Vec<MediumGroup>, String> {
+        parse_discover_groups(std::env::var("DISCOVER_GROUPS").ok().as_deref())
+    }
+
     #[cfg(test)]
     pub(crate) fn from_entries(entries: Vec<NodeMedium>) -> Self {
         Self(entries)
@@ -70,5 +75,45 @@ impl NodeMediums {
 
     pub(crate) fn selects_medium(&self, medium: &str) -> bool {
         medium.eq_ignore_ascii_case("publisher") || self.is_open_medium(medium)
+    }
+}
+
+fn parse_discover_groups(value: Option<&str>) -> Result<Vec<MediumGroup>, String> {
+    let value = value.unwrap_or("music");
+    let mut groups = Vec::new();
+    for name in value.split(',').map(str::trim) {
+        let group = MediumGroup::from_name(name)
+            .ok_or_else(|| format!("DISCOVER_GROUPS has unknown group: {name}"))?;
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    if groups.is_empty() {
+        return Err("DISCOVER_GROUPS must name at least one group".to_string());
+    }
+    Ok(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_discover_groups;
+    use stophammer_parser::medium_group::MediumGroup;
+
+    #[test]
+    fn discover_groups_defaults_to_music() {
+        assert_eq!(parse_discover_groups(None), Ok(vec![MediumGroup::Music]));
+    }
+
+    #[test]
+    fn discover_groups_accepts_comma_separated_group_names() {
+        assert_eq!(
+            parse_discover_groups(Some("music,podcast")),
+            Ok(vec![MediumGroup::Music, MediumGroup::Podcast])
+        );
+    }
+
+    #[test]
+    fn discover_groups_rejects_unknown_names() {
+        assert!(parse_discover_groups(Some("music,video")).is_err());
     }
 }

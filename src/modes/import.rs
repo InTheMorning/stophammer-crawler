@@ -1876,16 +1876,22 @@ pub async fn run(
         std::process::exit(1);
     });
 
+    let discover_groups = crate::node_mediums::NodeMediums::discover_groups_from_env()
+        .unwrap_or_else(|err| {
+            eprintln!("import: {err}");
+            std::process::exit(1);
+        });
     let config = Arc::new(if dry_run {
         CrawlConfig::dry_run(
             DEFAULT_USER_AGENT,
             std::time::Duration::from_secs(IMPORT_FETCH_TIMEOUT_SECS),
         )
         .with_revalidate(revalidate)
+        .with_discover_groups(discover_groups.clone())
     } else {
         let mut config = CrawlConfig::from_env_with_force(force).with_revalidate(revalidate);
         config.fetch_timeout = std::time::Duration::from_secs(IMPORT_FETCH_TIMEOUT_SECS);
-        config
+        config.with_discover_groups(discover_groups)
     });
 
     let client = Arc::new(build_feed_fetch_client());
