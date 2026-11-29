@@ -15,8 +15,11 @@ use crate::crawl::{CrawlReport, DEFAULT_USER_AGENT};
 use crate::feed_skip::FeedSkipDb;
 use crate::modes::batch::{self, OutcomeSink, UrlPass};
 use crate::modes::import::{open_state_connection, set_import_progress_value};
+use crate::modes::podcastindex_tag::{TagListResult, collect_tag_list};
 use crate::modes::refresh::{FeedsRecentItem, ingest_url_from_env, query_origin_from_ingest_url};
-use crate::podcastindex_api::{Credentials, MusicListRow, fetch_music_list};
+use crate::podcastindex_api::{
+    Credentials, MusicListRow, TagListRow, fetch_music_list, fetch_tag_page,
+};
 
 /// One feed that the node holds (ADR 0081 §4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,6 +534,44 @@ fn candidate_sink(
     })
 }
 
+fn row_identities(row: &MusicListRow) -> [Option<String>; 2] {
+    [
+        row.podcast_guid
+            .as_ref()
+            .map(|guid| format!("guid:{}", guid.to_lowercase())),
+        Some(format!("url:{}", comparable_url(&row.url))),
+    ]
+}
+
+fn is_peertube_feed_url(url: &str) -> bool {
+    let Some((_, path)) = url
+        .split_once("//")
+        .and_then(|(_, rest)| rest.split_once('/'))
+    else {
+        return false;
+    };
+    path.starts_with("feeds/videos.xml?videoChannelId=")
+        || path.starts_with("feeds/podcast/videos.xml?videoChannelId=")
+}
+
+/// Give the rows of a complete VTS list, or `None` when an error stopped the
+/// list. A list that is not complete gives no candidate (ADR 0114 §5.1).
+fn complete_vts_rows(result: TagListResult) -> Option<Vec<MusicListRow>> {
+    if let Some(error) = result.stop_error {
+        eprintln!("podcastindex: VTS list is not complete: {error}");
+        return None;
+    }
+    Some(result.rows.into_iter().map(music_row_from_tag).collect())
+}
+
+fn music_row_from_tag(row: TagListRow) -> MusicListRow {
+    MusicListRow {
+        id: row.id,
+        url: row.url,
+        podcast_guid: row.podcast_guid,
+    }
+}
+
 /// Do one pass with three reads and sends given as closures.
 ///
 /// `read_list` gives the music list. `read_node` gives the feeds of the node.
@@ -540,6 +581,7 @@ fn candidate_sink(
 ///
 /// The report includes URL differences held on another host (stophammer ADR 0104 §4).
 /// The pipeline gets `Vec<String>` and no API field (ADR 0081 §3).
+#[cfg(test)]
 async fn run_pass<L, LFut, N, NFut, P, PFut>(
     store: &Arc<Mutex<AttemptStore>>,
     now: i64,
@@ -556,16 +598,70 @@ where
     P: FnOnce(Vec<String>, OutcomeSink) -> PFut,
     PFut: std::future::Future<Output = ()>,
 {
+    run_pass_with_vts(
+        store,
+        now,
+        dry_run,
+        read_list,
+        || async { Ok(None) },
+        read_node,
+        pipeline,
+    )
+    .await
+}
+
+/// Do one pass with the music list and an optional complete VTS list.
+async fn run_pass_with_vts<L, LFut, V, VFut, N, NFut, P, PFut>(
+    store: &Arc<Mutex<AttemptStore>>,
+    now: i64,
+    dry_run: bool,
+    read_list: L,
+    read_vts: V,
+    read_node: N,
+    pipeline: P,
+) -> Result<PassReport, String>
+where
+    L: FnOnce() -> LFut,
+    LFut: std::future::Future<Output = Result<Vec<MusicListRow>, String>>,
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = Result<Option<Vec<MusicListRow>>, String>>,
+    N: FnOnce() -> NFut,
+    NFut: std::future::Future<Output = Result<Vec<NodeFeed>, String>>,
+    P: FnOnce(Vec<String>, OutcomeSink) -> PFut,
+    PFut: std::future::Future<Output = ()>,
+{
     let list = read_list().await?;
     let rows = list.len();
     let list_ids: HashSet<i64> = list.iter().map(|row| row.id).collect();
+    let vts = read_vts().await?;
     let node = read_node().await?;
 
     let Classification {
         held,
-        candidates,
+        mut candidates,
         url_differences,
-    } = classify(list, &node);
+    } = classify(list.clone(), &node);
+    if let Some(vts) = vts {
+        let mut identities: HashSet<String> =
+            list.iter().flat_map(row_identities).flatten().collect();
+        let vts_rows: Vec<MusicListRow> = vts
+            .into_iter()
+            .filter(|row| !is_peertube_feed_url(&row.url))
+            .filter(|row| {
+                let row_identities = row_identities(row);
+                if row_identities
+                    .iter()
+                    .flatten()
+                    .any(|identity| identities.contains(identity))
+                {
+                    return false;
+                }
+                identities.extend(row_identities.into_iter().flatten());
+                true
+            })
+            .collect();
+        candidates.extend(classify(vts_rows, &node).candidates);
+    }
     let total_candidates = candidates.len();
     let ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
     let attempts = store
@@ -680,7 +776,7 @@ fn fail(err: &str) -> ! {
 
 /// Run one pass of the `podcastindex` mode (ADR 0081 §1).
 pub async fn run(options: PassOptions) {
-    let credentials = Credentials::from_env().unwrap_or_else(|err| fail(&err));
+    let credentials = Arc::new(Credentials::from_env().unwrap_or_else(|err| fail(&err)));
 
     let store = Arc::new(Mutex::new(AttemptStore::open(&options.state)));
     let now = unix_now();
@@ -696,8 +792,43 @@ pub async fn run(options: PassOptions) {
 
     let list_client = client.clone();
     let api_base = options.api_base.clone();
+    let list_credentials = Arc::clone(&credentials);
     let read_list = move || async move {
-        fetch_music_list(&list_client, &api_base, &credentials, DEFAULT_USER_AGENT).await
+        fetch_music_list(
+            &list_client,
+            &api_base,
+            &list_credentials,
+            DEFAULT_USER_AGENT,
+        )
+        .await
+    };
+
+    let vts_enabled = reads_vts_list(&node_mediums);
+    let vts_client = client.clone();
+    let vts_api_base = options.api_base.clone();
+    let vts_credentials = Arc::clone(&credentials);
+    let read_vts = move || async move {
+        if !vts_enabled {
+            return Ok(None);
+        }
+        let result = collect_tag_list(
+            |start_at| {
+                fetch_tag_page(
+                    &vts_client,
+                    &vts_api_base,
+                    &vts_credentials,
+                    DEFAULT_USER_AGENT,
+                    "podcast-valueTimeSplit",
+                    start_at,
+                    crate::podcastindex_api::TAG_PAGE_MAX,
+                )
+            },
+            0,
+            std::time::Duration::ZERO,
+            1_000,
+        )
+        .await;
+        Ok(complete_vts_rows(result))
     };
 
     let read_node = move || async move {
@@ -726,13 +857,25 @@ pub async fn run(options: PassOptions) {
         batch::run_urls_with_sink(urls, pass, Some(sink))
     };
 
-    let report = run_pass(&store, now, options.dry_run, read_list, read_node, pipeline)
-        .await
-        .unwrap_or_else(|err| fail(&err));
+    let report = run_pass_with_vts(
+        &store,
+        now,
+        options.dry_run,
+        read_list,
+        read_vts,
+        read_node,
+        pipeline,
+    )
+    .await
+    .unwrap_or_else(|err| fail(&err));
     if options.dry_run {
         eprintln!("podcastindex: dry run, no URL went to the pipeline");
     }
     eprintln!("{report}");
+}
+
+fn reads_vts_list(node_mediums: &crate::node_mediums::NodeMediums) -> bool {
+    node_mediums.is_open_group(stophammer_parser::medium_group::MediumGroup::Podcast)
 }
 
 #[cfg(test)]
@@ -740,7 +883,8 @@ mod tests {
     use super::{
         Attempt, AttemptStore, MAX_DUE_CANDIDATES, MAX_LIST_ROWS, MIN_LIST_ROWS, NodeFeed,
         PassReport, RETRY_WAIT_SECS, UrlDifference, check_limits, classify, comparable_url,
-        count_import_gap, run_pass, split_waiting, waits,
+        complete_vts_rows, count_import_gap, is_peertube_feed_url, reads_vts_list, run_pass,
+        run_pass_with_vts, split_waiting, waits,
     };
     use crate::crawl::{CrawlOutcome, CrawlReport};
     use crate::podcastindex_api::MusicListRow;
@@ -761,6 +905,129 @@ mod tests {
             feed_guid: guid.to_string(),
             feed_url: url.to_string(),
         }
+    }
+
+    #[test]
+    fn vts_list_with_a_stop_error_gives_no_rows() {
+        use crate::modes::podcastindex_tag::TagListResult;
+        use crate::podcastindex_api::TagListRow;
+
+        let tag_row = TagListRow {
+            id: 7,
+            title: None,
+            url: "https://vts.example/a.xml".to_string(),
+            podcast_guid: None,
+        };
+        let stopped = TagListResult {
+            rows: vec![tag_row.clone()],
+            requests: 2,
+            pages_with_rows: 1,
+            api_total: None,
+            stop_error: Some("HTTP 500".to_string()),
+        };
+        assert_eq!(complete_vts_rows(stopped), None);
+        let complete = TagListResult {
+            rows: vec![tag_row],
+            requests: 2,
+            pages_with_rows: 1,
+            api_total: None,
+            stop_error: None,
+        };
+        assert_eq!(
+            complete_vts_rows(complete),
+            Some(vec![row(7, "https://vts.example/a.xml", None)])
+        );
+    }
+
+    #[test]
+    fn peertube_filter_removes_only_the_two_feed_paths() {
+        assert!(is_peertube_feed_url(
+            "https://video.example/feeds/videos.xml?videoChannelId=abc"
+        ));
+        assert!(is_peertube_feed_url(
+            "https://video.example/feeds/podcast/videos.xml?videoChannelId=abc"
+        ));
+        assert!(!is_peertube_feed_url(
+            "https://video.example/feeds/videos.xml"
+        ));
+        assert!(!is_peertube_feed_url(
+            "https://video.example/feeds/podcast/abc.xml"
+        ));
+    }
+
+    #[test]
+    fn vts_list_is_read_only_for_an_open_podcast_group() {
+        use stophammer_parser::medium_group::{Admission, NodeMedium};
+
+        let music_only = crate::node_mediums::NodeMediums::from_entries(vec![NodeMedium {
+            group: "music".to_string(),
+            admission: Admission::Open,
+        }]);
+        let podcast_open = crate::node_mediums::NodeMediums::from_entries(vec![NodeMedium {
+            group: "podcast".to_string(),
+            admission: Admission::Open,
+        }]);
+        assert!(!reads_vts_list(&music_only));
+        assert!(reads_vts_list(&podcast_open));
+    }
+
+    #[tokio::test]
+    async fn vts_candidates_join_music_candidates_and_respect_node_and_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let now = 100 * DAY;
+        store
+            .lock()
+            .unwrap()
+            .record(
+                2,
+                "https://vts.example/wait.xml",
+                "rejected",
+                Some("[music_podcast] no_song"),
+                now - DAY,
+            )
+            .unwrap();
+        let music: Vec<MusicListRow> = (0..MIN_LIST_ROWS)
+            .map(|id| {
+                row(
+                    i64::try_from(id).unwrap(),
+                    &format!("https://music.example/{id}"),
+                    None,
+                )
+            })
+            .collect();
+        let mut node_feeds: Vec<NodeFeed> = music
+            .iter()
+            .map(|row| node(&format!("held-{}", row.id), &row.url))
+            .collect();
+        node_feeds.push(node("held-vts", "https://vts.example/held.xml"));
+        let vts = vec![
+            row(1_000_001, "https://vts.example/new.xml", None),
+            row(1_000_002, "https://vts.example/held.xml", Some("held-vts")),
+            row(2, "https://vts.example/wait.xml", None),
+            row(1_000_003, "https://music.example/0", None),
+        ];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink_seen = Arc::clone(&seen);
+        let report = run_pass_with_vts(
+            &store,
+            now,
+            false,
+            || async move { Ok(music) },
+            || async move { Ok(Some(vts)) },
+            || async move { Ok(node_feeds) },
+            move |urls, _sink| {
+                *sink_seen.lock().unwrap() = urls;
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["https://vts.example/new.xml".to_string()]
+        );
+        assert_eq!(report.waiting, 1);
     }
 
     #[test]

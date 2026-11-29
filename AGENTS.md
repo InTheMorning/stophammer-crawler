@@ -68,8 +68,10 @@ with a `source_blocked` answer gives no follow URL.
 
 [stophammer ADR 0081](../docs/adr/0081-a-daily-pass-reads-the-podcastindex-music-list.md)
 adds the `podcastindex` mode. The module `src/modes/podcastindex.rs` reads the
-PodcastIndex music list and the feed list of the node. It sends the missing
-music feeds through the `feed` pipeline, and a failed candidate waits 7 days.
+PodcastIndex music list and the feed list of the node. When the node has an
+open group `podcast`, the mode also reads the VTS tag list of ADR 0114 §5.
+It skips the PeerTube feed paths from that record. It sends missing feeds
+through the `feed` pipeline, and a failed candidate waits 7 days.
 `import` keeps its schedule until the measurement of ADR 0081 section 10 is
 complete.
 
