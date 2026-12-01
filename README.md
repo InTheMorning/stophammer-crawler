@@ -241,8 +241,9 @@ podcastindex: rows=8601 held=8403 candidates=198 waiting=142 sent=56 accepted=56
 A dry run also prints `podcastindex: dry run, no URL went to the pipeline`.
 
 A candidate that fails waits 7 days before the next attempt. The wait is in
-`music_list_attempts`. `import` keeps its schedule until the measurement of
-ADR 0081 section 10 is complete.
+`music_list_attempts`. No timer starts `import` (stophammer ADR 0118). The
+pass counts each feed that a manual `import` run accepted and that the music
+list does not hold.
 
 ### podcastindex-tag
 

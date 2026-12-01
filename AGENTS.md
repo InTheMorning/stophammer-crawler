@@ -72,8 +72,9 @@ PodcastIndex music list and the feed list of the node. When the node has an
 open group `podcast`, the mode also reads the VTS tag list of ADR 0114 §5.
 It skips the PeerTube feed paths from that record. It sends missing feeds
 through the `feed` pipeline, and a failed candidate waits 7 days.
-`import` keeps its schedule until the measurement of ADR 0081 section 10 is
-complete.
+
+No timer starts `import` ([stophammer ADR 0118](../docs/adr/0118-import-runs-on-request.md)).
+The operator starts each run.
 
 The fetch cache keeps no row for a medium rejection or for an ingest answer
 of `413` (`CrawlOutcome::keeps_no_cache_row`). The skip list waits seven days
