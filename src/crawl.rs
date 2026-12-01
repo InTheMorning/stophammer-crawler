@@ -1540,6 +1540,7 @@ pub(crate) mod tests {
         let src = "https://band.example/feed.xml";
         let target = "https://bucket.example/feed.xml?X-Amz-Signature=x";
         assert_eq!(super::kept_final_url(src, target, &[hop(302)]), src);
+        assert_eq!(super::kept_final_url(src, target, &[hop(303)]), src);
         assert_eq!(super::kept_final_url(src, target, &[hop(307)]), src);
         assert_eq!(
             super::kept_final_url(src, target, &[hop(301), hop(302)]),
