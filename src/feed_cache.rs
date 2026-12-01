@@ -275,7 +275,25 @@ impl FeedCacheDb {
         }
     }
 
+    /// Clear each `rejected` answer one time (`stophammer` ADR 0110 §10.6).
+    ///
+    /// Read the mark first, with no lock. `node_answer` follows `body_gzip`
+    /// in each row, so the `UPDATE` reads each body of the cache. On a large
+    /// cache that scan takes minutes. A run must not do it again after the
+    /// mark exists, and it must not wait for the write lock of another
+    /// crawler.
     fn clear_rejected_answers_once(&self) {
+        let cleared = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM feed_cache_meta WHERE key='adr0110_rejected_cleared'",
+                [],
+                |_| Ok(()),
+            )
+            .optional();
+        if matches!(cleared, Ok(Some(()))) {
+            return;
+        }
         let result = self.conn.execute_batch(
             "BEGIN IMMEDIATE;
              UPDATE feed_cache SET node_answer=NULL, node_reason=NULL, answered_at=NULL
@@ -347,6 +365,28 @@ mod tests {
         assert_eq!(
             db.get(url).unwrap().node_answer.as_deref(),
             Some("rejected")
+        );
+    }
+
+    #[test]
+    fn a_reopen_after_the_clear_takes_no_write_lock() {
+        let path = temp_db();
+        drop(FeedCacheDb::open(&path));
+        let other = Connection::open(&path).expect("second connection");
+        other
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("second connection holds the write lock");
+        let started = std::time::Instant::now();
+        drop(FeedCacheDb::open(&path));
+        let elapsed = started.elapsed();
+        other
+            .execute_batch("COMMIT;")
+            .expect("release the write lock");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stophammer ADR 0110 §10.6: the one-time clear ran again and waited \
+             {elapsed:?} for the write lock. Read the mark before the UPDATE \
+             in clear_rejected_answers_once."
         );
     }
 
