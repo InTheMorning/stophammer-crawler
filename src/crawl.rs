@@ -1056,6 +1056,22 @@ fn followed_permanent_redirect(redirects: &[RedirectHop]) -> bool {
     !redirects.is_empty() && redirects.iter().all(|hop| matches!(hop.status, 301 | 308))
 }
 
+/// The final URL that the fetch cache keeps for a `200` (`stophammer` ADR
+/// 0117 §3).
+///
+/// The cache keeps `canonical_url` when each hop is `301` or `308`, or when
+/// the fetch followed no redirect. After a `302`, `303` or `307` hop it keeps
+/// `url`. The target of a temporary redirect can be a signed URL that
+/// expires, and a later `304` or an `ndjson` replay sends the kept URL with
+/// no hops.
+fn kept_final_url<'a>(url: &'a str, canonical_url: &'a str, redirects: &[RedirectHop]) -> &'a str {
+    if redirects.iter().all(|hop| matches!(hop.status, 301 | 308)) {
+        canonical_url
+    } else {
+        url
+    }
+}
+
 /// The rejection reasons that mean the node holds no content for this URL
 /// under its own source URL, or that an operator decision on the URL may
 /// change with no changed body (`stophammer` ADR 0051 §5, ADR 0053 §1). The
@@ -1190,7 +1206,7 @@ async fn ingest_fresh_and_cache(
         let last_modified = header_str(headers, LAST_MODIFIED);
         let fetched_at = unix_now();
         let entry = FetchedFeed {
-            final_url: canonical_url,
+            final_url: kept_final_url(url, canonical_url, redirects),
             etag: etag.as_deref(),
             last_modified: last_modified.as_deref(),
             content_sha256: &hash,
@@ -1512,6 +1528,29 @@ pub(crate) mod tests {
     use stophammer_parser::types::IngestFeedData;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
+
+    /// `stophammer` ADR 0117 §3: the cache keeps the source URL after a
+    /// temporary hop, and the target after permanent hops only.
+    #[test]
+    fn the_cache_keeps_the_source_url_after_a_temporary_hop() {
+        let hop = |status| RedirectHop {
+            url: "https://band.example/feed.xml".to_string(),
+            status,
+        };
+        let src = "https://band.example/feed.xml";
+        let target = "https://bucket.example/feed.xml?X-Amz-Signature=x";
+        assert_eq!(super::kept_final_url(src, target, &[hop(302)]), src);
+        assert_eq!(super::kept_final_url(src, target, &[hop(307)]), src);
+        assert_eq!(
+            super::kept_final_url(src, target, &[hop(301), hop(302)]),
+            src
+        );
+        assert_eq!(
+            super::kept_final_url(src, target, &[hop(301), hop(308)]),
+            target
+        );
+        assert_eq!(super::kept_final_url(src, src, &[]), src);
+    }
 
     fn sample_feed_data() -> IngestFeedData {
         IngestFeedData {
