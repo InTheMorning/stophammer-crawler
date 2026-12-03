@@ -292,8 +292,8 @@ impl ProgressStore {
             params![
                 url,
                 report.fetch_http_status.map(i64::from),
-                report.outcome.label(),
-                report.outcome.reason(),
+                report.kept_label(),
+                report.kept_reason(),
                 report.raw_medium.as_deref(),
                 report.parsed_feed_guid.as_deref(),
                 duration_ms,
@@ -327,6 +327,12 @@ impl ProgressStore {
             .ok()?;
 
         let (http_status, outcome, reason, medium, last_attempted) = row;
+
+        // `stophammer` ADR 0121 §4: no skip applies while the node waits for
+        // a second report of a body that does not parse.
+        if crate::feed_skip::is_retire_pending(reason.as_deref()) {
+            return None;
+        }
 
         // Check TTL expiry — if set and expired, re-evaluate
         if let Some(ttl_days) = skip_ttl_days {
@@ -2420,6 +2426,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         }
     }
 

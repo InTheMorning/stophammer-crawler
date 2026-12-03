@@ -132,6 +132,7 @@ impl FeedCacheDb {
 
         let db = Self { conn };
         db.clear_rejected_answers_once();
+        db.clear_parse_error_answers_once();
         db
     }
 
@@ -306,6 +307,31 @@ impl FeedCacheDb {
             eprintln!("feed_cache: WARNING: failed to clear rejected answers: {error}");
         }
     }
+
+    fn clear_parse_error_answers_once(&self) {
+        let cleared = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM feed_cache_meta WHERE key='adr0121_parse_error_cleared'",
+                [],
+                |_| Ok(()),
+            )
+            .optional();
+        if matches!(cleared, Ok(Some(()))) {
+            return;
+        }
+        let result = self.conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE feed_cache SET node_answer=NULL, node_reason=NULL, answered_at=NULL
+               WHERE node_answer='parse_error'
+                 AND NOT EXISTS (SELECT 1 FROM feed_cache_meta WHERE key='adr0121_parse_error_cleared');
+             INSERT OR IGNORE INTO feed_cache_meta(key,value) VALUES ('adr0121_parse_error_cleared','1');
+             COMMIT;"
+        );
+        if let Err(error) = result {
+            eprintln!("feed_cache: WARNING: failed to clear parse error answers: {error}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -365,6 +391,45 @@ mod tests {
         assert_eq!(
             db.get(url).unwrap().node_answer.as_deref(),
             Some("rejected")
+        );
+    }
+
+    #[test]
+    fn adr0121_first_start_clears_only_parse_error_answers_once() {
+        let path = temp_db();
+        let parse_url = "https://example.com/parse.xml";
+        let accepted_url = "https://example.com/accepted.xml";
+        {
+            let db = FeedCacheDb::open(&path);
+            db.put(parse_url, &sample_entry("parse"));
+            db.put(accepted_url, &sample_entry("accepted"));
+            db.record_node_answer(parse_url, "parse_error", Some("old parse"), 1);
+            db.record_node_answer(accepted_url, "accepted", Some("kept"), 1);
+            db.conn
+                .execute(
+                    "DELETE FROM feed_cache_meta WHERE key='adr0121_parse_error_cleared'",
+                    [],
+                )
+                .unwrap();
+        }
+        let db = FeedCacheDb::open(&path);
+        assert_eq!(
+            db.get(parse_url).unwrap().node_answer,
+            None,
+            "stophammer ADR 0121 fix: first start must clear parse errors"
+        );
+        assert_eq!(
+            db.get(accepted_url).unwrap().node_reason.as_deref(),
+            Some("kept"),
+            "stophammer ADR 0121 fix: clear must preserve other answers"
+        );
+        db.record_node_answer(parse_url, "parse_error", Some("new parse"), 2);
+        drop(db);
+        let db = FeedCacheDb::open(&path);
+        assert_eq!(
+            db.get(parse_url).unwrap().node_reason.as_deref(),
+            Some("new parse"),
+            "stophammer ADR 0121 fix: later start must not clear again"
         );
     }
 

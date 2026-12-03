@@ -840,6 +840,7 @@ mod tests {
             parsed_feed: Some(feed),
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         }
     }
 
@@ -855,6 +856,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         }
     }
 
@@ -1254,6 +1256,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         };
 
         assert_eq!(
@@ -1513,6 +1516,7 @@ mod tests {
                     parsed_feed: None,
                     redirects: Vec::new(),
                     wasted_200: false,
+                    report_again: None,
                 },
                 other => panic!("unexpected fetch of {other}"),
             };
@@ -1584,6 +1588,7 @@ mod tests {
                     parsed_feed: None,
                     redirects: Vec::new(),
                     wasted_200: false,
+                    report_again: None,
                 },
                 "https://pub2.example/feed.xml" => CrawlReport {
                     outcome: CrawlOutcome::FetchError {
@@ -1600,6 +1605,7 @@ mod tests {
                     parsed_feed: None,
                     redirects: Vec::new(),
                     wasted_200: false,
+                    report_again: None,
                 },
                 other => panic!("unexpected fetch of {other}"),
             };

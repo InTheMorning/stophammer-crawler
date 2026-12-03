@@ -57,8 +57,9 @@ pub struct CrawlConfig {
     /// stub's own loopback address.
     pub allow_private_targets: bool,
     /// When true, a `404` or `410` from the requested URL, with no redirect
-    /// before it, posts one gone report to the node (ADR 0067 §1,
-    /// `stophammer` repository). The `feed`, `refresh` and `gossip` modes
+    /// before it, posts one gone report (ADR 0067 §1), and an unparseable
+    /// `2xx` body posts one report (ADR 0121 §1), to the node.
+    /// The `feed`, `refresh` and `gossip` modes
     /// set this. `import` and `ndjson` leave it `false`, because they fetch
     /// feeds the index does not hold.
     pub report_gone: bool,
@@ -459,9 +460,31 @@ pub struct CrawlReport {
     /// whose body hashes the same as the cached row. `false` by default,
     /// and on every report that is not a live `200` fetch.
     pub wasted_200: bool,
+    /// The node reason to keep when the crawler must send the report of a
+    /// body that does not parse again at the next fetch (`stophammer`
+    /// ADR 0121 §4): the node answered `retire_pending: true`, or the post
+    /// got no valid answer. `None` for each other report.
+    pub(crate) report_again: Option<&'static str>,
 }
 
 impl CrawlReport {
+    /// The answer label to keep in the fetch cache and the skip tables.
+    /// A report to send again keeps `rejected` (`stophammer` ADR 0121 §4).
+    pub(crate) fn kept_label(&self) -> &str {
+        if self.report_again.is_some() {
+            "rejected"
+        } else {
+            self.outcome.label()
+        }
+    }
+
+    /// The answer reason to keep in the fetch cache and the skip tables.
+    /// A report to send again keeps a reason with `retire_pending=true`, so
+    /// the next fetch sends it and no skip applies (`stophammer` ADR 0121 §4).
+    pub(crate) fn kept_reason(&self) -> Option<&str> {
+        self.report_again.or_else(|| self.outcome.reason())
+    }
+
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         self.outcome.is_retryable()
@@ -495,7 +518,7 @@ struct ParseFailure {
 ///
 /// The crawler gives no fallback GUID. A body with no `<channel>`, no
 /// `<title>` or no `podcast:guid` is a failure, as malformed XML is. The
-/// caller sends no ingest for a failure.
+/// caller sends an ADR 0121 report when its mode enables `report_gone`.
 fn parse_feed_xml(xml: &str) -> Result<IngestFeedData, ParseFailure> {
     profile::stophammer().parse(xml).map_err(|e| ParseFailure {
         reason: e.to_string(),
@@ -645,6 +668,7 @@ fn build_crawl_report(
         // cannot tell a wasted `200`. `crawl_feed_report` sets the field
         // itself, on the one report that can be one.
         wasted_200: false,
+        report_again: None,
     }
 }
 
@@ -827,6 +851,95 @@ fn build_gone_report_payload(url: &str, http_status: u16, crawl_token: &str) -> 
     })
 }
 
+/// The kept reason after the node answered `retire_pending: true` to a
+/// report of a body that does not parse (`stophammer` ADR 0121 §4).
+pub(crate) const NOT_A_FEED_PENDING_REASON: &str = "source_not_a_feed [retire_pending=true]";
+
+/// The kept reason after a report of a body that does not parse got no valid
+/// node answer. The next fetch sends the report again (`stophammer` ADR 0121 §4).
+pub(crate) const NOT_A_FEED_REPORT_FAILED_REASON: &str =
+    "not_a_feed_report_failed [retire_pending=true]";
+
+/// Builds the report of a `200` body that the parser refuses
+/// (`stophammer` ADR 0121 §1).
+fn build_not_a_feed_report_payload(
+    source_url: &str,
+    canonical_url: &str,
+    http_status: u16,
+    content_hash: &str,
+    parse_error: &str,
+    redirects: &[RedirectHop],
+    crawl_token: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "canonical_url": canonical_url,
+        "source_url": source_url,
+        "crawl_token": crawl_token,
+        "http_status": http_status,
+        "content_hash": content_hash,
+        "feed_data": null,
+        "force_reingest": false,
+        "redirects": redirects,
+        "parse_error": parse_error,
+    })
+}
+
+/// Posts one report of a `200` body that the parser refuses (`stophammer`
+/// ADR 0121 §1). Returns the node answer, or `None` when the post fails or
+/// the answer is not valid. A failure logs a warning.
+async fn post_not_a_feed_report(
+    source_url: &str,
+    canonical_url: &str,
+    http_status: u16,
+    content_hash: &str,
+    parse_error: &str,
+    redirects: &[RedirectHop],
+    config: &CrawlConfig,
+) -> Option<IngestResponse> {
+    let payload = build_not_a_feed_report_payload(
+        source_url,
+        canonical_url,
+        http_status,
+        content_hash,
+        parse_error,
+        redirects,
+        &config.crawl_token,
+    );
+    let response = match send_to_node(&payload, config).await {
+        Ok(response) => response,
+        Err(error) => {
+            eprintln!("  not_a_feed_report: WARNING: post failed for {source_url}: {error}");
+            return None;
+        }
+    };
+    let status = response.status();
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(error) => {
+            eprintln!(
+                "  not_a_feed_report: WARNING: could not read node answer for {source_url}: {error}"
+            );
+            return None;
+        }
+    };
+    if !status.is_success() {
+        eprintln!(
+            "  not_a_feed_report: WARNING: node answered {status} for {source_url}: {}",
+            body_preview(body.as_bytes())
+        );
+        return None;
+    }
+    match serde_json::from_str(&body) {
+        Ok(answer) => Some(answer),
+        Err(error) => {
+            eprintln!(
+                "  not_a_feed_report: WARNING: non-JSON node answer for {source_url}: {error}"
+            );
+            None
+        }
+    }
+}
+
 /// Post one gone report to the node for a `404` or `410` from the requested
 /// URL, with no redirect before it (ADR 0067 §1, `stophammer` repository).
 ///
@@ -893,14 +1006,37 @@ pub async fn ingest_cached_feed_report(
     let feed_data = match parse_feed_xml(raw_xml) {
         Ok(data) => data,
         Err(failure) => {
-            return parse_failure_report(
+            let mut report = parse_failure_report(
                 failure,
                 http_status,
                 canonical_url.to_string(),
-                content_hash,
+                content_hash.clone(),
                 raw_xml.to_string(),
                 redirects.to_vec(),
             );
+            if config.report_gone
+                && http_status == 200
+                && let Some(reason) = report.outcome.reason()
+            {
+                let answer = post_not_a_feed_report(
+                    source_url,
+                    canonical_url,
+                    http_status,
+                    &content_hash,
+                    reason,
+                    redirects,
+                    config,
+                )
+                .await;
+                report.report_again = match answer {
+                    Some(answer) if answer.retire_pending == Some(true) => {
+                        Some(NOT_A_FEED_PENDING_REASON)
+                    }
+                    Some(_) => None,
+                    None => Some(NOT_A_FEED_REPORT_FAILED_REASON),
+                };
+            }
+            return report;
         }
     };
 
@@ -1132,12 +1268,12 @@ fn write_cache_row(
     cache: &FeedCache,
     url: &str,
     entry: &FetchedFeed<'_>,
-    outcome: &CrawlOutcome,
+    report: &CrawlReport,
     at: i64,
 ) {
     // A medium rejection or an ingest answer of 413 keeps no row. See
     // `CrawlOutcome::keeps_no_cache_row`.
-    if outcome.keeps_no_cache_row() {
+    if report.outcome.keeps_no_cache_row() {
         remove_cache_row(cache, url);
         return;
     }
@@ -1149,11 +1285,11 @@ fn write_cache_row(
             );
         }
     }
-    if is_uncached_node_answer(outcome) {
+    if is_uncached_node_answer(&report.outcome) {
         return;
     }
     match cache.lock() {
-        Ok(guard) => guard.record_node_answer(url, outcome.label(), outcome.reason(), at),
+        Ok(guard) => guard.record_node_answer(url, report.kept_label(), report.kept_reason(), at),
         Err(e) => {
             eprintln!(
                 "crawl: WARNING: feed cache lock poisoned; skipped recording node answer for {url}: {e}"
@@ -1213,7 +1349,7 @@ async fn ingest_fresh_and_cache(
             body: &xml,
             fetched_at,
         };
-        write_cache_row(cache, url, &entry, &report.outcome, fetched_at);
+        write_cache_row(cache, url, &entry, &report, fetched_at);
     }
 
     report
@@ -1262,7 +1398,7 @@ async fn ingest_kept_body(
             Ok(guard) if report.outcome.keeps_no_cache_row() => guard.remove(url),
             Ok(guard) if is_uncached_node_answer(&report.outcome) => guard.clear_node_answer(url),
             Ok(guard) => {
-                guard.record_node_answer(url, report.outcome.label(), report.outcome.reason(), at);
+                guard.record_node_answer(url, report.kept_label(), report.kept_reason(), at);
             }
             Err(e) => {
                 eprintln!(
@@ -3511,6 +3647,257 @@ pub(crate) mod tests {
             payload["redirects"],
             serde_json::json!([]),
             "the ingest payload must send an empty redirects list when there was no redirect"
+        );
+    }
+
+    // ---- stub-server tests for reports without a parsed feed ----
+
+    #[tokio::test]
+    async fn adr0121_reports_a_redirected_body_that_does_not_parse() {
+        let (end_addr, end_handle) = spawn_stub(stub_response(
+            "HTTP/1.1 200 OK",
+            &[],
+            b"<html>not a feed</html>",
+        ))
+        .await;
+        let end_url = format!("http://{end_addr}/home");
+        let (start_addr, start_handle) = spawn_stub(stub_response(
+            "HTTP/1.1 301 Moved Permanently",
+            &[("location", &end_url)],
+            b"",
+        ))
+        .await;
+        let source_url = format!("http://{start_addr}/feed.xml");
+        let (node_addr, node_handle) = spawn_stub(stub_response(
+            "HTTP/1.1 200 OK",
+            &[("content-type", "application/json")],
+            br#"{"accepted":false,"reason":"source_not_a_feed","retire_pending":true}"#,
+        ))
+        .await;
+        let mut config = test_config(format!("http://{node_addr}/ingest/feed"));
+        config.report_gone = true;
+        let cache = test_cache();
+
+        let report =
+            crawl_feed_report(&no_redirect_client(), &source_url, &config, Some(&cache)).await;
+        let _ = start_handle.await.expect("redirect stub");
+        let _ = end_handle.await.expect("final body stub");
+        let request = node_handle.await.expect("node stub");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("report JSON");
+        assert_eq!(
+            payload["source_url"], source_url,
+            "stophammer ADR 0121 fix: report must retain the requested source URL"
+        );
+        assert_eq!(
+            payload["canonical_url"], end_url,
+            "stophammer ADR 0121 fix: report must name the final URL"
+        );
+        assert_eq!(
+            payload["http_status"], 200,
+            "stophammer ADR 0121 fix: report must retain the final status"
+        );
+        assert_eq!(
+            payload["feed_data"],
+            serde_json::Value::Null,
+            "stophammer ADR 0121 fix: report must have no feed data"
+        );
+        assert!(
+            payload["parse_error"].as_str().is_some(),
+            "stophammer ADR 0121 fix: report must include the parser error"
+        );
+        assert_eq!(
+            payload["redirects"].as_array().map(Vec::len),
+            Some(1),
+            "stophammer ADR 0121 fix: report must include the redirect hop"
+        );
+        assert!(
+            matches!(report.outcome, CrawlOutcome::ParseError(_)),
+            "stophammer ADR 0121 fix: crawl outcome must remain a parse error"
+        );
+        let cached = cache
+            .lock()
+            .expect("cache lock")
+            .get(&source_url)
+            .expect("cached row");
+        assert_eq!(
+            cached.node_answer.as_deref(),
+            Some("rejected"),
+            "stophammer ADR 0121 fix: pending answer must be cached as rejected"
+        );
+        assert_eq!(
+            cached.node_reason.as_deref(),
+            Some("source_not_a_feed [retire_pending=true]"),
+            "stophammer ADR 0121 fix: pending reason must reach the fetch cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn adr0121_posts_the_report_again_after_a_304() {
+        let body = b"<html>not a feed</html>";
+        let (feed_addr, feed_handle) = spawn_multi_stub(vec![
+            stub_response("HTTP/1.1 200 OK", &[("etag", "\"v1\"")], body),
+            stub_response("HTTP/1.1 304 Not Modified", &[], b""),
+        ])
+        .await;
+        let node_answer =
+            br#"{"accepted":false,"reason":"source_not_a_feed","retire_pending":true}"#;
+        let (node_addr, node_handle) = spawn_multi_stub(vec![
+            stub_response(
+                "HTTP/1.1 200 OK",
+                &[("content-type", "application/json")],
+                node_answer,
+            ),
+            stub_response(
+                "HTTP/1.1 200 OK",
+                &[("content-type", "application/json")],
+                node_answer,
+            ),
+        ])
+        .await;
+        let mut config = test_config(format!("http://{node_addr}/ingest/feed"));
+        config.report_gone = true;
+        let client = no_redirect_client();
+        let cache = test_cache();
+        let feed_url = format!("http://{feed_addr}/feed.xml");
+        let report = crawl_feed_report(&client, &feed_url, &config, Some(&cache)).await;
+        assert!(matches!(report.outcome, CrawlOutcome::ParseError(_)));
+        let next = crawl_feed_report(&client, &feed_url, &config, Some(&cache)).await;
+        let requests = feed_handle.await.expect("feed requests");
+        let node_requests = node_handle.await.expect("two report requests");
+        assert_eq!(
+            node_requests.len(),
+            2,
+            "stophammer ADR 0121 fix: retire_pending must post again after 304"
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(
+            matches!(next.outcome, CrawlOutcome::ParseError(_)),
+            "stophammer ADR 0121 fix: 304 report keeps the parse error outcome"
+        );
+    }
+
+    const ADR0121_PENDING_ANSWER: &[u8] =
+        br#"{"accepted":false,"reason":"source_not_a_feed","retire_pending":true}"#;
+
+    /// Crawls one URL whose server gives `feed`, with a node stub that
+    /// answers `retire_pending: true`. Returns the report and the node
+    /// request, or `None` when the crawler posted no request.
+    async fn adr0121_crawl(
+        feed: Vec<u8>,
+        report_gone: bool,
+    ) -> (super::CrawlReport, Option<StubRequest>) {
+        let (feed_addr, feed_handle) = spawn_stub(feed).await;
+        let (node_addr, node_handle) = spawn_stub(stub_response(
+            "HTTP/1.1 200 OK",
+            &[("content-type", "application/json")],
+            ADR0121_PENDING_ANSWER,
+        ))
+        .await;
+        let mut config = test_config(format!("http://{node_addr}/ingest/feed"));
+        config.report_gone = report_gone;
+        let url = format!("http://{feed_addr}/feed.xml");
+        let report = crawl_feed_report(&no_redirect_client(), &url, &config, None).await;
+        let _ = feed_handle.await.expect("feed stub");
+        // The post ends before `crawl_feed_report` returns. A short wait
+        // covers the time that the stub needs to end its task.
+        let request = tokio::time::timeout(Duration::from_millis(500), node_handle)
+            .await
+            .ok()
+            .map(|joined| joined.expect("node stub"));
+        (report, request)
+    }
+
+    #[tokio::test]
+    async fn adr0121_reports_xml_with_no_podcast_guid() {
+        let body = b"<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>No GUID</title></channel></rss>";
+        let (report, request) =
+            adr0121_crawl(stub_response("HTTP/1.1 200 OK", &[], body), true).await;
+        let request = request.expect(
+            "stophammer ADR 0121 fix: a 200 body with no podcast:guid must post one report",
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("report JSON");
+        assert!(
+            payload["parse_error"].as_str().is_some() && payload["feed_data"].is_null(),
+            "stophammer ADR 0121 fix: the report must have parse_error and no feed_data"
+        );
+        assert!(
+            report.report_again == Some(super::NOT_A_FEED_PENDING_REASON),
+            "stophammer ADR 0121 fix: keep the retire_pending answer of the node"
+        );
+    }
+
+    #[tokio::test]
+    async fn adr0121_a_failed_post_sends_the_report_again_after_a_304() {
+        let body = b"<html>not a feed</html>";
+        let (feed_addr, feed_handle) = spawn_multi_stub(vec![
+            stub_response("HTTP/1.1 200 OK", &[("etag", "\"v1\"")], body),
+            stub_response("HTTP/1.1 304 Not Modified", &[], b""),
+        ])
+        .await;
+        let (node_addr, node_handle) = spawn_multi_stub(vec![
+            stub_response("HTTP/1.1 500 Internal Server Error", &[], b"node error"),
+            stub_response(
+                "HTTP/1.1 200 OK",
+                &[("content-type", "application/json")],
+                ADR0121_PENDING_ANSWER,
+            ),
+        ])
+        .await;
+        let mut config = test_config(format!("http://{node_addr}/ingest/feed"));
+        config.report_gone = true;
+        let client = no_redirect_client();
+        let cache = test_cache();
+        let feed_url = format!("http://{feed_addr}/feed.xml");
+        let first = crawl_feed_report(&client, &feed_url, &config, Some(&cache)).await;
+        assert_eq!(
+            first.report_again,
+            Some(super::NOT_A_FEED_REPORT_FAILED_REASON),
+            "stophammer ADR 0121 fix: a failed post must keep a reason that sends the report again"
+        );
+        let next = crawl_feed_report(&client, &feed_url, &config, Some(&cache)).await;
+        let _ = feed_handle.await.expect("feed requests");
+        let node_requests = node_handle.await.expect("two report requests");
+        assert_eq!(
+            node_requests.len(),
+            2,
+            "stophammer ADR 0121 fix: a 304 after a failed post must post the report again"
+        );
+        assert_eq!(
+            next.report_again,
+            Some(super::NOT_A_FEED_PENDING_REASON),
+            "stophammer ADR 0121 fix: keep the retire_pending answer of the second post"
+        );
+    }
+
+    #[tokio::test]
+    async fn adr0121_posts_no_report_when_report_gone_is_false() {
+        let (report, request) = adr0121_crawl(
+            stub_response("HTTP/1.1 200 OK", &[], b"<html>not a feed</html>"),
+            false,
+        )
+        .await;
+        assert!(
+            request.is_none() && report.report_again.is_none(),
+            "stophammer ADR 0121 fix: import and ndjson modes must post no report"
+        );
+    }
+
+    #[tokio::test]
+    async fn adr0121_posts_no_report_for_a_500() {
+        let (report, request) = adr0121_crawl(
+            stub_response(
+                "HTTP/1.1 500 Internal Server Error",
+                &[],
+                b"<html>error</html>",
+            ),
+            true,
+        )
+        .await;
+        assert!(
+            request.is_none() && report.report_again.is_none(),
+            "stophammer ADR 0121 fix: only a 2xx body that does not parse posts a report"
         );
     }
 

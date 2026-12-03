@@ -38,6 +38,9 @@ pub const PRIOR_REFUSAL_RETRY_DAYS: i64 = 30;
 /// (`stophammer` ADR 0110 §9.8). The caller has already checked that the
 /// fetch gave `200`.
 fn repeated_failure(outcome: &str, reason: Option<&str>) -> Option<String> {
+    if is_retire_pending(reason) {
+        return None;
+    }
     match outcome {
         "parse_error" => Some(format!("prior parse error: {}", reason.unwrap_or_default())),
         "ingest_error" if reason.is_some_and(|r| r.starts_with("ingest http 413")) => {
@@ -114,6 +117,12 @@ pub(crate) fn is_index_medium(raw_medium: &str, groups: &NodeMediums) -> bool {
 /// with no medium, so the crawler skips such a body with no time limit. The
 /// shared skip list and the import memory both use this rule. The caller
 /// checks that the fetch gave `200`.
+/// True when a kept reason tells that the node waits for a second answer
+/// (`stophammer` ADR 0110 §10.5 and ADR 0121 §4).
+pub(crate) fn is_retire_pending(reason: Option<&str>) -> bool {
+    reason.is_some_and(|value| value.contains("retire_pending=true"))
+}
+
 pub(crate) fn is_unparsed_channel_without_medium(
     outcome: &str,
     reason: Option<&str>,
@@ -203,6 +212,12 @@ impl FeedSkipDb {
 
         let (http_status, outcome, reason, medium, last_seen_at) = row?;
 
+        // `stophammer` ADR 0121 §4: no skip applies while the node waits for
+        // a second report of a body that does not parse.
+        if is_retire_pending(reason.as_deref()) {
+            return None;
+        }
+
         if let Some(ttl) = ttl_days {
             let ttl_secs = i64::try_from(ttl.saturating_mul(86_400)).unwrap_or(i64::MAX);
             if unix_now().saturating_sub(last_seen_at) > ttl_secs {
@@ -270,7 +285,7 @@ impl FeedSkipDb {
         let now = unix_now();
         let http_status = report.fetch_http_status.map(i64::from);
         let label = report.outcome.label();
-        let reason = report.outcome.reason();
+        let reason = report.kept_reason();
 
         if let Err(e) = self.conn.execute(
             "INSERT INTO feed_outcomes (
@@ -334,6 +349,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         }
     }
 
@@ -774,6 +790,50 @@ mod tests {
             db.should_skip(url, None).as_deref(),
             Some(UNPARSED_NO_MEDIUM_SKIP_REASON),
             "the skip of a body with no medium has no time limit"
+        );
+    }
+
+    #[test]
+    fn adr0121_pending_answer_gets_no_medium_skip() {
+        let db = FeedSkipDb::open(&temp_db());
+        let url = "https://example.com/now-a-podcast.xml";
+        let mut report = unparsed_report("missing podcast:guid", Some("podcast"));
+        report.report_again = Some(crate::crawl::NOT_A_FEED_PENDING_REASON);
+        db.record_outcome(url, &report, "gossip");
+        assert_eq!(
+            db.should_skip(url, None),
+            None,
+            "stophammer ADR 0121 fix: a retire_pending answer must not get a medium skip"
+        );
+    }
+
+    #[test]
+    fn adr0121_pending_answer_is_not_a_repeated_failure() {
+        assert_eq!(
+            repeated_failure(
+                "parse_error",
+                Some("source_not_a_feed [retire_pending=true]")
+            ),
+            None,
+            "stophammer ADR 0121 fix: a parse error with retire_pending=true must not skip"
+        );
+        assert!(
+            repeated_failure("parse_error", Some("missing podcast:guid")).is_some(),
+            "stophammer ADR 0121 fix: a parse error with no pending answer keeps its skip"
+        );
+    }
+
+    #[test]
+    fn adr0121_pending_parse_error_does_not_skip_the_next_fetch() {
+        let db = FeedSkipDb::open(&temp_db());
+        let url = "https://example.com/no-medium.xml";
+        let mut report = unparsed_report("missing podcast:guid", None);
+        report.report_again = Some(crate::crawl::NOT_A_FEED_PENDING_REASON);
+        db.record_outcome(url, &report, "gossip");
+        assert_eq!(
+            db.should_skip(url, None),
+            None,
+            "stophammer ADR 0121 fix: retire_pending parse error must not skip a fetch"
         );
     }
 

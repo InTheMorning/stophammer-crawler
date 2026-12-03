@@ -1413,6 +1413,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         }
     }
 

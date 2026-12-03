@@ -978,6 +978,7 @@ fn build_import_timeout_report(timeout_secs: u64) -> CrawlReport {
         parsed_feed: None,
         redirects: Vec::new(),
         wasted_200: false,
+        report_again: None,
     }
 }
 
@@ -2241,6 +2242,7 @@ mod tests {
             parsed_feed: Some(sample_parsed_feed()),
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         }
     }
 
@@ -2710,6 +2712,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         };
 
         assert!(build_import_audit_row(&candidate, &report, 1_700_000_000).is_none());
@@ -2733,6 +2736,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         };
 
         assert!(build_import_audit_row(&candidate, &report, 1_700_000_000).is_none());
@@ -3181,6 +3185,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         };
 
         assert_eq!(wavlake_throttle_delay(&report, 1), Duration::from_secs(301));
@@ -3199,6 +3204,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         };
 
         assert_eq!(
@@ -3222,6 +3228,7 @@ mod tests {
             parsed_feed: None,
             redirects: Vec::new(),
             wasted_200: false,
+            report_again: None,
         }
     }
 
