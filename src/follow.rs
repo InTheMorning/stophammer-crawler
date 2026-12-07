@@ -303,6 +303,7 @@ mod tests {
             explicit: false,
             description: None,
             author_name: None,
+            itunes_author_name: None,
             persons: Vec::new(),
             entity_ids: Vec::new(),
             links: Vec::new(),
