@@ -304,6 +304,8 @@ mod tests {
             description: None,
             author_name: None,
             itunes_author_name: None,
+            chapters_url: None,
+            chapters_type: None,
             persons: Vec::new(),
             entity_ids: Vec::new(),
             links: Vec::new(),
