@@ -49,7 +49,7 @@ The recommended operator install surfaces are published from the main
 The crawler release bundle includes:
 
 - `stophammer-crawler`
-- the systemd units of `gossip`, `podcastindex`, `crawl` and `import`, and the timers of `podcastindex` and `crawl`
+- the systemd units of `gossip`, `podcastindex`, `refresh`, `crawl` and `import`, and the timers of `podcastindex`, `refresh` and `crawl`
 - example env files
 - `sysusers.d` / `tmpfiles.d` snippets
 
