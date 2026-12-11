@@ -65,6 +65,36 @@ const RECONCILIATION_INITIAL_DELAY_SECS: u64 = 10;
 const RECONCILIATION_STEADY_STATE_SECS: u64 = 60;
 const RECONCILIATION_MAX_INTERVAL_SECS: u64 = 300;
 
+// The queries on `archive.db`. The listener indexes `created_at` and `hash`
+// separately. An `ORDER BY created_at DESC, hash DESC` with no `WHERE` thus
+// reads the full archive. The test `archive_queries_use_the_listener_index`
+// examines the plan of each query in this block.
+const ARCHIVE_HAS_ROWS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM messages LIMIT 1)";
+const ARCHIVE_OLDEST_CREATED_AT_SQL: &str = "SELECT MIN(created_at) FROM messages";
+const ARCHIVE_NEWEST_CREATED_AT_SQL: &str = "SELECT MAX(created_at) FROM messages";
+const ARCHIVE_HIGH_WATER_SQL: &str = "SELECT created_at, hash FROM messages
+     WHERE created_at = (SELECT MAX(created_at) FROM messages)
+     ORDER BY hash DESC
+     LIMIT 1";
+const ARCHIVE_LEGACY_CURSOR_SQL: &str = "SELECT created_at, hash FROM messages
+     WHERE created_at >= ?1
+     ORDER BY created_at ASC, hash ASC
+     LIMIT 1";
+const ARCHIVE_REPLAY_AFTER_CURSOR_SQL: &str = "SELECT hash, payload, created_at FROM messages
+     WHERE (created_at > ?1 OR (created_at = ?1 AND hash > ?2))
+       AND (created_at < ?3 OR (created_at = ?3 AND hash <= ?4))
+     ORDER BY created_at ASC, hash ASC
+     LIMIT ?5";
+const ARCHIVE_REPLAY_SINCE_SQL: &str = "SELECT hash, payload, created_at FROM messages
+     WHERE created_at >= ?1
+       AND (created_at < ?2 OR (created_at = ?2 AND hash <= ?3))
+     ORDER BY created_at ASC, hash ASC
+     LIMIT ?4";
+const ARCHIVE_RECONCILIATION_SQL: &str = "SELECT hash, payload, created_at FROM messages
+     WHERE created_at > ?1 OR (created_at = ?1 AND hash > ?2)
+     ORDER BY created_at ASC, hash ASC
+     LIMIT 1000";
+
 #[derive(Debug, serde::Deserialize)]
 struct GossipNotification {
     #[allow(dead_code)]
@@ -242,16 +272,12 @@ impl ProgressStore {
 
         let ts_i64 = i64::try_from(timestamp).unwrap_or(i64::MAX);
         let cursor = archive_conn
-            .query_row(
-                "SELECT created_at, hash FROM messages WHERE created_at >= ?1 ORDER BY created_at ASC, hash ASC LIMIT 1",
-                params![ts_i64],
-                |row| {
-                    Ok(ArchiveCursor {
-                        created_at: row.get(0)?,
-                        hash: row.get(1)?,
-                    })
-                },
-            )
+            .query_row(ARCHIVE_LEGACY_CURSOR_SQL, params![ts_i64], |row| {
+                Ok(ArchiveCursor {
+                    created_at: row.get(0)?,
+                    hash: row.get(1)?,
+                })
+            })
             .ok()?;
 
         self.set_archive_cursor(&cursor);
@@ -1003,9 +1029,7 @@ fn validate_archive_schema(conn: &Connection) -> Result<(), String> {
     // One row is sufficient. A count reads each row of a large archive at
     // each start.
     let has_rows: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM messages LIMIT 1)", [], |row| {
-            row.get(0)
-        })
+        .query_row(ARCHIVE_HAS_ROWS_SQL, [], |row| row.get(0))
         .map_err(|e| format!("failed to read archive messages: {e}"))?;
     if !has_rows {
         return Err("archive.db 'messages' table is empty".to_string());
@@ -1016,39 +1040,30 @@ fn validate_archive_schema(conn: &Connection) -> Result<(), String> {
 
 /// Return the newest `(created_at, hash)` row in the archive.
 fn get_archive_high_water_mark(conn: &Connection) -> Option<ArchiveCursor> {
-    conn.query_row(
-        "SELECT created_at, hash FROM messages ORDER BY created_at DESC, hash DESC LIMIT 1",
-        [],
-        |row| {
-            Ok(ArchiveCursor {
-                created_at: row.get(0)?,
-                hash: row.get(1)?,
-            })
-        },
-    )
+    conn.query_row(ARCHIVE_HIGH_WATER_SQL, [], |row| {
+        Ok(ArchiveCursor {
+            created_at: row.get(0)?,
+            hash: row.get(1)?,
+        })
+    })
     .ok()
 }
 
-/// Return the oldest `(created_at, hash)` row in the archive.
-fn get_archive_oldest_cursor(conn: &Connection) -> Option<ArchiveCursor> {
-    conn.query_row(
-        "SELECT created_at, hash FROM messages ORDER BY created_at ASC, hash ASC LIMIT 1",
-        [],
-        |row| {
-            Ok(ArchiveCursor {
-                created_at: row.get(0)?,
-                hash: row.get(1)?,
-            })
-        },
-    )
-    .ok()
+/// Return the `created_at` of the newest row in the archive.
+fn get_archive_newest_created_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(ARCHIVE_NEWEST_CREATED_AT_SQL, [], |row| row.get(0))
+}
+
+/// Return the `created_at` of the oldest row in the archive.
+fn get_archive_oldest_created_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(ARCHIVE_OLDEST_CREATED_AT_SQL, [], |row| row.get(0))
 }
 
 /// Fail-closed check: is the stored archive cursor still within the retained archive window?
 fn check_archive_continuity(conn: &Connection, cursor: &ArchiveCursor) -> Result<(), String> {
-    let min_created_at: i64 = conn
-        .query_row("SELECT MIN(created_at) FROM messages", [], |row| row.get(0))
-        .map_err(|e| format!("failed to query archive min created_at: {e}"))?;
+    let min_created_at = get_archive_oldest_created_at(conn)
+        .map_err(|e| format!("failed to query archive min created_at: {e}"))?
+        .ok_or("archive.db 'messages' table has no created_at value")?;
 
     if cursor.created_at < min_created_at {
         return Err(format!(
@@ -1147,13 +1162,7 @@ async fn replay_from_archive(
 
     loop {
         let messages: Vec<ArchiveMessage> = if let Some(ref cur) = current_cursor {
-            let mut stmt = match conn.prepare(
-                "SELECT hash, payload, created_at FROM messages
-                 WHERE (created_at > ?1 OR (created_at = ?1 AND hash > ?2))
-                   AND (created_at < ?3 OR (created_at = ?3 AND hash <= ?4))
-                 ORDER BY created_at ASC, hash ASC
-                 LIMIT ?5",
-            ) {
+            let mut stmt = match conn.prepare(ARCHIVE_REPLAY_AFTER_CURSOR_SQL) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("gossip: ERROR: failed to prepare cursor batch query: {e}");
@@ -1183,13 +1192,7 @@ async fn replay_from_archive(
                 }
             }
         } else {
-            let mut stmt = match conn.prepare(
-                "SELECT hash, payload, created_at FROM messages
-                 WHERE created_at >= ?1
-                   AND (created_at < ?2 OR (created_at = ?2 AND hash <= ?3))
-                 ORDER BY created_at ASC, hash ASC
-                 LIMIT ?4",
-            ) {
+            let mut stmt = match conn.prepare(ARCHIVE_REPLAY_SINCE_SQL) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("gossip: ERROR: failed to prepare since batch query: {e}");
@@ -1413,18 +1416,13 @@ fn read_rows_after_cursor(
     };
 
     // ADR 0062 §8: a cursor that falls behind must show in the log.
-    if let Some(newest) = get_archive_high_water_mark(&conn)
-        && let Some(warning) = cursor_lag_warning(cursor.created_at, newest.created_at)
+    if let Ok(Some(newest)) = get_archive_newest_created_at(&conn)
+        && let Some(warning) = cursor_lag_warning(cursor.created_at, newest)
     {
         eprintln!("{warning}");
     }
 
-    let mut stmt = match conn.prepare(
-        "SELECT hash, payload, created_at FROM messages
-             WHERE created_at > ?1 OR (created_at = ?1 AND hash > ?2)
-             ORDER BY created_at ASC, hash ASC
-             LIMIT 1000",
-    ) {
+    let mut stmt = match conn.prepare(ARCHIVE_RECONCILIATION_SQL) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("gossip: reconciliation: failed to prepare query: {e}");
@@ -1749,8 +1747,10 @@ pub async fn run(
             0 // cursor-based replay, since is unused
         } else {
             // Bootstrap from oldest available archive row
-            get_archive_oldest_cursor(&archive_conn)
-                .map_or(0, |c| u64::try_from(c.created_at).unwrap_or(0))
+            get_archive_oldest_created_at(&archive_conn)
+                .ok()
+                .flatten()
+                .map_or(0, |created_at| u64::try_from(created_at).unwrap_or(0))
         };
 
         (effective_cursor, Some(high_water), since)
@@ -1948,6 +1948,8 @@ mod tests {
     use rusqlite::Connection;
     use stophammer_parser::types::{IngestFeedData, IngestRemoteFeedRef};
 
+    /// Makes an archive with the table and the index of the podping listener
+    /// (`podping-gossipwatcher`, `src/archive.rs`).
     fn create_test_archive(messages: &[(&str, &str, i64)]) -> Connection {
         let conn = Connection::open_in_memory().expect("in-memory db");
         conn.execute_batch(
@@ -1955,7 +1957,8 @@ mod tests {
                 hash       TEXT PRIMARY KEY,
                 payload    BLOB,
                 created_at INTEGER
-            )",
+            );
+            CREATE INDEX idx_messages_created_at ON messages(created_at);",
         )
         .expect("create messages table");
         for (hash, payload, created_at) in messages {
@@ -2180,13 +2183,7 @@ mod tests {
             created_at: 1000,
             hash: "aaa".to_string(),
         };
-        let mut stmt = conn
-            .prepare(
-                "SELECT hash, payload, created_at FROM messages
-                 WHERE created_at > ?1 OR (created_at = ?1 AND hash > ?2)
-                 ORDER BY created_at ASC, hash ASC",
-            )
-            .expect("prepare");
+        let mut stmt = conn.prepare(ARCHIVE_RECONCILIATION_SQL).expect("prepare");
         let results: Vec<String> = stmt
             .query_map(params![cursor.created_at, cursor.hash], |row| {
                 row.get::<_, String>(0)
@@ -3331,15 +3328,81 @@ mod tests {
     }
 
     #[test]
-    fn oldest_cursor_returns_earliest_row() {
+    fn oldest_and_newest_created_at_give_the_limits_of_the_archive() {
         let conn = create_test_archive(&[
             ("hash_a", "{}", 2000),
             ("hash_b", "{}", 1000),
             ("hash_c", "{}", 1500),
         ]);
-        let oldest = get_archive_oldest_cursor(&conn).expect("should find min");
-        assert_eq!(oldest.created_at, 1000);
-        assert_eq!(oldest.hash, "hash_b");
+        assert_eq!(get_archive_oldest_created_at(&conn), Ok(Some(1000)));
+        assert_eq!(get_archive_newest_created_at(&conn), Ok(Some(2000)));
+
+        let empty = create_test_archive(&[]);
+        assert_eq!(get_archive_oldest_created_at(&empty), Ok(None));
+        assert_eq!(get_archive_newest_created_at(&empty), Ok(None));
+        assert!(get_archive_high_water_mark(&empty).is_none());
+    }
+
+    /// Gives the steps of the query plan of `sql`. Each parameter is NULL,
+    /// because the plan does not depend on the values.
+    fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare the plan");
+        stmt.query_map(
+            rusqlite::params_from_iter(vec![rusqlite::types::Null; stmt.parameter_count()]),
+            |row| row.get(3),
+        )
+        .expect("query the plan")
+        .collect::<Result<_, _>>()
+        .expect("read the plan")
+    }
+
+    #[test]
+    fn archive_queries_use_the_listener_index() {
+        let conn = create_test_archive(&[]);
+        let queries = [
+            ARCHIVE_OLDEST_CREATED_AT_SQL,
+            ARCHIVE_NEWEST_CREATED_AT_SQL,
+            ARCHIVE_HIGH_WATER_SQL,
+            ARCHIVE_LEGACY_CURSOR_SQL,
+            ARCHIVE_REPLAY_AFTER_CURSOR_SQL,
+            ARCHIVE_REPLAY_SINCE_SQL,
+            ARCHIVE_RECONCILIATION_SQL,
+        ];
+        for sql in queries {
+            let plan = query_plan(&conn, sql);
+            assert!(
+                plan.iter().any(|step| step.starts_with("SEARCH messages"))
+                    && !plan.iter().any(|step| step.starts_with("SCAN")),
+                "this query reads the full podping archive. Give it a limit on \
+                 `created_at`, which the listener indexes.\n{sql}\n{plan:#?}"
+            );
+        }
+
+        // `LIMIT 1` stops this scan at its first row.
+        let plan = query_plan(&conn, ARCHIVE_HAS_ROWS_SQL);
+        assert!(
+            plan.iter()
+                .filter(|step| step.starts_with("SCAN messages"))
+                .all(|step| step.contains("INDEX")),
+            "{plan:#?}"
+        );
+
+        // A query that is not in this list gets no plan check.
+        let (code, _) = include_str!("gossip.rs")
+            .split_once("\nmod tests {")
+            .expect("the test module is in this file");
+        let listed: usize = queries
+            .iter()
+            .chain([&ARCHIVE_HAS_ROWS_SQL])
+            .map(|sql| sql.matches("FROM messages").count())
+            .sum();
+        assert_eq!(
+            code.matches("FROM messages").count(),
+            listed,
+            "put each archive query in an `ARCHIVE_*_SQL` constant and in the list of this test"
+        );
     }
 
     #[test]
