@@ -374,7 +374,7 @@ for multi-gigabyte snapshots.
 | `--audit-output <path>` | | off | Optional cached-feed NDJSON dump of successfully ingested `200 OK` feeds |
 | `--audit-replace` | | off | Replace `--audit-output` instead of appending to it |
 | `--dry-run` | | off | Log without fetching/ingesting |
-| `--skip-known-non-music` | | off | Skip rows already known to fail the music/publisher medium gate, including non-`music` mediums and absent `podcast:medium` |
+| `--skip-known-non-music` | | off | Skip rows that the importer memory records as outside the groups of the node. The memory gives the medium, a medium refusal of the node, or a parse error with no `podcast:medium` |
 | `--skip-known-success` | | off | Skip rows already known to have reached `accepted`, `no_change`, or `skipped_known_success` in importer memory |
 | `--wavlake-only` | | off | Restrict snapshot import to `wavlake.com` / `www.wavlake.com` feeds; without this flag, normal import excludes Wavlake rows |
 | `--cursor <id>` | | stored cursor | Start from an explicit PodcastIndex id instead of the stored cursor |
@@ -482,8 +482,10 @@ Progress is stored in `--state`. If the process is interrupted, the next run
 resumes from the last completed batch. `--reset` clears the cursor.
 
 Rows without `raw_xml` (e.g. fetch errors captured in the NDJSON) are
-automatically skipped. Transient ingest failures (429, 5xx) are retried
-up to 3 times with exponential backoff before counting as an error.
+automatically skipped. A row gets at most 3 ingest attempts when the
+node answers `408`, `425`, `429`, `502`, `503` or `504`, or when the connection
+fails. The wait between attempts doubles. Each POST also follows the node `429`
+rule of the `gossip` section.
 
 ### gossip
 
@@ -597,7 +599,9 @@ from the publisher reference of a music feed does not read the skip.
 
 The shared skip database also skips a feed for 7 days after a parse error or
 after a node `413` (`stophammer` ADR 0030, ADR 0110 §9.8). The `413` rule
-applies to each feed. After 7 days, one fetch tries the feed again.
+applies to each feed. After 7 days, one fetch tries the feed again. A channel
+with no `<title>` or no `podcast:guid`, and with no `podcast:medium`, skips with
+no time limit (`stophammer` ADR 0074 §3b).
 
 No skip applies while the last answer of the node has `retire_pending: true`
 (ADR 0110 §10.5).
@@ -609,8 +613,9 @@ feeds are periodically re-evaluated.
 When the node answers `429` to an ingest POST, or does not accept the
 connection, the crawler sends the same POST again, at most 8 times in all. It
 waits for the `Retry-After` of the node, or 1, 2, 4, 8, 16, 32 and 60 seconds.
-The longest wait is 60 seconds. So a fast pass slows down, and a restart of the
-node drops no feed.
+The longest wait is 60 seconds. So a fast pass slows down, and a short restart
+of the node drops no feed. After the eighth attempt, the crawler records an
+ingest error.
 
 #### Gossip options
 
@@ -687,7 +692,7 @@ replay:
 - It follows at most 10 redirects. The ingest request gives each hop.
 - It reads at most 16 MiB of a body.
 - `feed`, `refresh`, `podcastindex` and `gossip` send one gone report to the
-  node for a `404` or `410` with no redirect, and for a `2xx` body that it
+  node for a `404` or `410` with no redirect, and for a `200` body that it
   cannot parse (stophammer ADR 0067 and ADR 0121). `import` and `ndjson` send
   no gone report.
 - `feed`, `refresh` and `gossip` follow the publisher link of a feed and the
@@ -699,8 +704,9 @@ replay:
 
 ## Environment variables
 
-- **`CRAWL_TOKEN`** (required) --
-  Shared secret for stophammer ingest auth.
+- **`CRAWL_TOKEN`** (required for each mode that sends to the node) --
+  Shared secret for stophammer ingest auth. `podcastindex-tag` and
+  `ndjson --dry-run` do not use it.
 - **`INGEST_URL`** --
   Stophammer ingest endpoint.
   Default: `http://localhost:8008/ingest/feed`
@@ -765,7 +771,11 @@ stophammer-crawler
 ```
 
 The core pipeline in `crawl.rs` calls `stophammer-parser` as a Rust library — no
-subprocess spawning. Every mode feeds URLs into the same `crawl_feed()` function:
+subprocess spawning. The modes `feed`, `refresh`, `podcastindex`, `import` and
+`gossip` send URLs into the same `crawl_feed()` function. `ndjson` sends a
+stored body into `ingest_cached_feed()`, with no fetch. `podcastindex-tag`
+reads the PodcastIndex tag list and crawls no feed. `crawl_feed()` does these
+steps:
 
 1. **Fetch** the RSS feed via `reqwest`
 2. **Hash** the raw response body with SHA-256

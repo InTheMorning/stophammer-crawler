@@ -58,7 +58,7 @@ pub struct CrawlConfig {
     pub allow_private_targets: bool,
     /// When true, a `404` or `410` from the requested URL, with no redirect
     /// before it, posts one gone report (ADR 0067 §1), and an unparseable
-    /// `2xx` body posts one report (ADR 0121 §1), to the node.
+    /// `200` body posts one report (ADR 0121 §1), to the node.
     /// The `feed`, `refresh` and `gossip` modes
     /// set this. `import` and `ndjson` leave it `false`, because they fetch
     /// feeds the index does not hold.
