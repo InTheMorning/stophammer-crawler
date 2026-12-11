@@ -152,6 +152,15 @@ pub(crate) struct Attempt {
     pub(crate) last_attempted_at: i64,
 }
 
+/// Read the accepted `import` rows from a start time.
+///
+/// The `+` is necessary. Without it, `SQLite` follows the primary key to get
+/// the sequence, and reads each row that `import` ever wrote.
+const ACCEPTED_IMPORTS_SINCE_SQL: &str = "SELECT podcastindex_id, feed_url
+     FROM import_feed_memory
+     WHERE fetch_outcome = 'accepted' AND last_attempted_at >= ?1
+     ORDER BY +podcastindex_id";
+
 /// The table `music_list_attempts` of `import_state.db` (ADR 0081 §5).
 ///
 /// The store opens the file with `open_state_connection`, so the schema of
@@ -303,11 +312,7 @@ impl AttemptStore {
         &self,
         since: i64,
     ) -> rusqlite::Result<Vec<(i64, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT podcastindex_id, feed_url FROM import_feed_memory
-             WHERE fetch_outcome = 'accepted' AND last_attempted_at >= ?1
-             ORDER BY podcastindex_id",
-        )?;
+        let mut stmt = self.conn.prepare(ACCEPTED_IMPORTS_SINCE_SQL)?;
         stmt.query_map([since], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect()
     }
@@ -881,12 +886,13 @@ fn reads_vts_list(node_mediums: &crate::node_mediums::NodeMediums) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Attempt, AttemptStore, MAX_DUE_CANDIDATES, MAX_LIST_ROWS, MIN_LIST_ROWS, NodeFeed,
-        PassReport, RETRY_WAIT_SECS, UrlDifference, check_limits, classify, comparable_url,
-        complete_vts_rows, count_import_gap, is_peertube_feed_url, reads_vts_list, run_pass,
-        run_pass_with_vts, split_waiting, waits,
+        ACCEPTED_IMPORTS_SINCE_SQL, Attempt, AttemptStore, MAX_DUE_CANDIDATES, MAX_LIST_ROWS,
+        MIN_LIST_ROWS, NodeFeed, PassReport, RETRY_WAIT_SECS, UrlDifference, check_limits,
+        classify, comparable_url, complete_vts_rows, count_import_gap, is_peertube_feed_url,
+        reads_vts_list, run_pass, run_pass_with_vts, split_waiting, waits,
     };
     use crate::crawl::{CrawlOutcome, CrawlReport};
+    use crate::modes::query_plan;
     use crate::podcastindex_api::MusicListRow;
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1766,6 +1772,38 @@ mod tests {
             counted,
             vec![(1, "https://a.example/1".to_string())],
             "only the accepted row after since with an ID outside the list counts"
+        );
+    }
+
+    #[test]
+    fn accepted_imports_come_in_the_sequence_of_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(&dir);
+        let store = AttemptStore::open(&path);
+        insert_memory(&path, 1, "https://a.example/1", "accepted", 700);
+        insert_memory(&path, 2, "https://a.example/2", "accepted", 600);
+        insert_memory(&path, 3, "https://a.example/3", "accepted", 100);
+        let ids: Vec<i64> = store
+            .accepted_imports_since(100)
+            .unwrap()
+            .iter()
+            .map(|row| row.0)
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3], "a row at the limit counts");
+    }
+
+    #[test]
+    fn the_import_gap_query_uses_the_index_of_the_accepted_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::open(&state_path(&dir));
+        let plan = query_plan(&store.conn, ACCEPTED_IMPORTS_SINCE_SQL);
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX idx_import_feed_memory_accepted"))
+                && !plan.iter().any(|step| step.starts_with("SCAN")),
+            "each `podcastindex` pass runs this query, and it reads the full \
+             `import_feed_memory` table. Keep the `+` in `ORDER BY` and the \
+             partial index of `initialize_state_schema`.\n{plan:#?}"
         );
     }
 

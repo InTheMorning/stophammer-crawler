@@ -1174,7 +1174,10 @@ fn initialize_state_schema(conn: &Connection) {
         CREATE INDEX IF NOT EXISTS idx_import_feed_memory_status
             ON import_feed_memory(fetch_http_status);
         CREATE INDEX IF NOT EXISTS idx_import_feed_memory_medium
-            ON import_feed_memory(raw_medium);",
+            ON import_feed_memory(raw_medium);
+        CREATE INDEX IF NOT EXISTS idx_import_feed_memory_accepted
+            ON import_feed_memory(last_attempted_at)
+            WHERE fetch_outcome = 'accepted';",
     )
     .expect("failed to initialize import state schema");
 

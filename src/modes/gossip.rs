@@ -1945,6 +1945,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modes::query_plan;
     use rusqlite::Connection;
     use stophammer_parser::types::{IngestFeedData, IngestRemoteFeedRef};
 
@@ -3341,21 +3342,6 @@ mod tests {
         assert_eq!(get_archive_oldest_created_at(&empty), Ok(None));
         assert_eq!(get_archive_newest_created_at(&empty), Ok(None));
         assert!(get_archive_high_water_mark(&empty).is_none());
-    }
-
-    /// Gives the steps of the query plan of `sql`. Each parameter is NULL,
-    /// because the plan does not depend on the values.
-    fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .expect("prepare the plan");
-        stmt.query_map(
-            rusqlite::params_from_iter(vec![rusqlite::types::Null; stmt.parameter_count()]),
-            |row| row.get(3),
-        )
-        .expect("query the plan")
-        .collect::<Result<_, _>>()
-        .expect("read the plan")
     }
 
     #[test]
