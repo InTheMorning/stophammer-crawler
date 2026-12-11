@@ -96,8 +96,9 @@ during a corrective pass.
 
 - **This crawler is untrusted.** ADR 0006. The node verifies what this crate
   sends. Never move a check out of the node to save a request.
-- **Six modes**, in `src/modes/`: `feed`, `import`, `ndjson`, `gossip`,
-  `refresh` and `podcastindex`. `crawl` is an alias of `feed`. There is no `podping` mode. The
+- **Seven modes**, in `src/modes/`: `feed`, `import`, `ndjson`, `gossip`,
+  `refresh`, `podcastindex` and `podcastindex-tag`. `crawl` is an alias of
+  `feed`. There is no `podping` mode. The
   `gossip` mode consumes the stream that carries podping notifications.
 - **A podping is never dropped.** [stophammer ADR
   0062](../docs/adr/0062-a-podping-is-never-dropped.md) owns the rule, and

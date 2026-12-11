@@ -6,17 +6,33 @@ Fetches RSS feeds, hashes content, parses with the `stophammer-parser` Rust
 library dependency, and submits results to a stophammer node's
 `/ingest/feed` endpoint.
 
-Five subcommands cover every discovery path:
+The crawler is not trusted. The node examines each feed that the crawler sends.
 
-- **feed** — one-shot URL list (file, args, env, or stdin)
-- **import** — batch scan a PodcastIndex SQLite snapshot with resume cursor
-- **ndjson** — replay cached feed NDJSON into stophammer without re-fetching
-- **gossip** — long-running gossip-listener SSE consumer with optional archive replay
-- **refresh** — corrective pass over the feeds that the node already holds (stophammer ADR 0047)
+The crawler has seven modes:
+
+- **feed** (alias **crawl**): crawl a list of URLs from arguments, a file, the environment or standard input.
+- **refresh**: crawl again each feed that the node holds (stophammer ADR 0047).
+- **podcastindex**: send the feeds of the PodcastIndex music list that the node does not hold (stophammer ADR 0081).
+- **import**: scan a PodcastIndex SQLite snapshot, with a resume cursor.
+- **gossip**: read the podping stream of a gossip listener. It runs all the time.
+- **ndjson**: send cached feed bodies again, with no fetch.
+- **podcastindex-tag**: write the feeds of one PodcastIndex tag list to a file, for research. It sends nothing to the node.
+
+## Schedule Of A Packaged Install
+
+The units in `packaging/systemd/` of the stophammer repository start the modes:
+
+| Mode | Unit | Start |
+|---|---|---|
+| `gossip` | `stophammer-gossip.service` | Always on |
+| `podcastindex` | `stophammer-podcastindex.timer` | Each 3 hours, at minute 30 |
+| `refresh` | `stophammer-refresh.timer` | Sunday at 03:00 |
+| `crawl` | `stophammer-crawl.timer` | Each hour, for the URLs in `FEED_URLS` |
+| `import` | `stophammer-import.service` | The operator starts it. No timer starts it (stophammer ADR 0118) |
 
 ## Requirements
 
-- Rust 1.85+ (edition 2024)
+- Rust 1.88 or later (edition 2024). The code uses `let` chains.
 - For import mode: a [PodcastIndex](https://podcastindex.org) database snapshot
 
 ## Installation
@@ -33,8 +49,7 @@ The recommended operator install surfaces are published from the main
 The crawler release bundle includes:
 
 - `stophammer-crawler`
-- systemd units for long-running `gossip` and optional one-shot `feed` /
-  `import` / `ndjson` runs
+- the systemd units of `gossip`, `podcastindex`, `crawl` and `import`, and the timers of `podcastindex` and `crawl`
 - example env files
 - `sysusers.d` / `tmpfiles.d` snippets
 
@@ -61,7 +76,8 @@ docker build \
   -t stophammer-crawler .
 ```
 
-That produces `target/release/stophammer-crawler`.
+The `cargo build` command makes `target/release/stophammer-crawler`.
+The `docker build` command makes the image `stophammer-crawler`.
 
 Quick checks from this checkout:
 
@@ -70,6 +86,8 @@ cargo run -- feed --help
 cargo run -- import --help
 cargo run -- ndjson --help
 cargo run -- gossip --help
+cargo run -- refresh --help
+cargo run -- podcastindex --help
 ```
 
 ## Usage
@@ -79,8 +97,8 @@ source build, use `./target/release/stophammer-crawler` instead.
 
 ### Global options
 
-`--force` and `--no-revalidate` apply to every mode. Place each flag before
-the mode name.
+`--force` and `--no-revalidate` apply to every mode. Each flag can be before
+or after the mode name.
 
 | Flag | Env | Default | Description |
 |------|-----|---------|-------------|
@@ -147,8 +165,9 @@ of each `open` group, and from `GET /node/publisher-feeds`. Each list is paged
 to the end. The path of `music` is `/v1`, and the path of each other group is
 `/{group}/v1` (`stophammer` ADR 0110 §9.3).
 
-The `podcastindex` mode reads the same lists. The mode derives each address from the origin of `INGEST_URL`, so
-it reads the node it writes to. It reads no local database,
+The mode derives each address from the origin of `INGEST_URL`, so it reads the
+node it writes to. The `podcastindex` mode reads the same lists. `refresh`
+reads no local database,
 because `feed_skip.db` and `import_state.db` record what the crawler attempted
 and not what the index holds. stophammer ADR 0047 owns this decision.
 
@@ -196,6 +215,9 @@ stophammer-crawler refresh --force 2>&1 | tee run.log
 analysis/bin/refresh_log_summary.sh run.log .
 ```
 
+At the end, the mode reads `GET /v1/publisher-links/stats` and writes one line
+that starts with `refresh: publisher links:`.
+
 ### podcastindex
 
 Run one pass over the PodcastIndex music list. The mode reads the list from
@@ -235,8 +257,17 @@ The global flags `--force` and `--no-revalidate` apply as in the other modes.
 At the end of the pass, the mode writes one report line to standard error:
 
 ```text
-podcastindex: rows=8601 held=8403 candidates=198 waiting=142 sent=56 accepted=56 rejected=0 import_gap=none
+podcastindex: rows=8601 held=8403 candidates=198 url_differences=0 waiting=142 sent=56 accepted=56 rejected=0 import_gap=none
 ```
+
+The mode stops with an error and sends nothing in these conditions
+(stophammer ADR 0081 §6):
+
+- The list has fewer than 1,000 rows or more than 20,000 rows.
+- More than 2,000 candidates are due.
+
+When the node holds the group `podcast` with the admission `open`, the mode
+also reads the VTS tag list (stophammer ADR 0114 §5).
 
 A dry run also prints `podcastindex: dry run, no URL went to the pipeline`.
 
@@ -256,7 +287,7 @@ The mode sends one request at a time, and it waits between the requests. It
 reads from `--start-at` until a page has no feeds. When `nextStartAt` is
 missing or is not larger than `start_at`, the next request starts at the
 largest feed ID of the page plus 1. The mode then writes a log line.
-PodcastIndex gave `nextStartAt=1` for `start_at=1` on 2026-11-28.
+PodcastIndex can give `nextStartAt=1` for `start_at=1`.
 
 The mode stops at the first error, also at a `429`. It then writes the rows
 that it has, writes `complete: no` and exits with status 1.
@@ -297,9 +328,8 @@ stophammer-crawler import \
 ```
 
 Normal snapshot import excludes Wavlake-hosted rows. Use `--wavlake-only` for
-the Wavlake-specific pass. The default `all_feeds` scope now jumps to the
-music-first PodcastIndex lower bound instead of replaying the full pre-music
-corpus from `0`.
+the Wavlake-specific pass. With no stored cursor, the default `all_feeds`
+scope starts at the first PodcastIndex ID of the music feeds, not at `0`.
 
 Restart or resume from an explicit `PodcastIndex` id:
 
@@ -361,12 +391,12 @@ persisted to the state DB before the batch loop starts. Cursor state is
 scoped by import mode inside the state DB, so normal import and
 `--wavlake-only` do not overwrite each other's resume positions.
 
-`--state` now stores both the batch cursor and durable per-row importer memory
+`--state` stores both the batch cursor and durable per-row importer memory
 in `import_feed_memory`, including the latest fetch status, outcome,
 `raw_medium`, `attempt_duration_ms`, and attempt counter for each attempted
 PodcastIndex row.
 
-Import mode now also guards each feed crawl with a hard deadline. If a feed
+Import mode guards each feed crawl with a hard deadline. If a feed
 gets stuck below the normal HTTP timeout layer, the importer logs an explicit
 timeout error for that row, records a retryable failure in `import_feed_memory`,
 and continues. Import mode does not retry failed rows within the same run; the
@@ -392,6 +422,9 @@ reruns do not append the same fetched body again. Use `--audit-replace` to
 truncate and rewrite the file instead. Import mode also creates an adjacent
 lock file while writing the NDJSON, so only one importer can target a given
 output path at a time.
+
+Import takes the lock file `<state>.lock`, so only one import runs with one
+state file at a time.
 
 Operational note:
 
@@ -470,7 +503,7 @@ Typical host setup:
 3. Confirm the resulting `archive.db` path on disk
 4. Point `--archive-db` at that path
 
-If the archive does not live at the default path, pass the actual path:
+`--archive-db` has no default. Give the path of the archive:
 
 ```bash
 stophammer-crawler gossip --archive-db /some/other/path/archive.db
@@ -493,7 +526,8 @@ default path inside the crawler container is:
 Uses gossip-listener's `archive.db` as a durable podping backlog. Survives
 restarts, SSE disconnects, and process crashes without losing notifications.
 
-First-time bootstrap (catches up on the last 24 hours of podpings):
+First-time bootstrap. With no `--since-hours` and no stored cursor, the mode
+starts at the oldest archive row. This example starts 24 hours ago:
 
 ```bash
 CRAWL_TOKEN=secret \
@@ -538,6 +572,11 @@ stophammer-crawler gossip
 
 #### Feed memory and skip logic
 
+Podpings of one URL inside its window give one more crawl when the window
+closes (stophammer ADR 0062). The window is 30 seconds. After a crawl that
+changes nothing, it doubles, to a maximum of 1 hour. A follow URL has its own
+cooldown of 5 minutes.
+
 `gossip_state.db` records the latest crawl result for each feed URL (HTTP
 status, outcome, medium, attempt count). With `--skip-known-non-music`, feeds
 proven irrelevant by a prior crawl are skipped on future notifications:
@@ -546,6 +585,9 @@ proven irrelevant by a prior crawl are skipped on future notifications:
   not `publisher`, or
 - a `[medium_music]` or `[medium_group]` refusal for a medium in no `open`
   group.
+
+The skip database applies only with `--skip-known-non-music`, in `gossip` and
+`import`. `feed` and `refresh` do not read it. `podcastindex` only writes it.
 
 The gossip, import and refresh modes read the groups of the node from
 `GET /node/info` at the start of each pass (`stophammer` ADR 0110 §9.1 and
@@ -564,9 +606,11 @@ Fetch errors (404, 429, timeouts), a node `429` and prior successful feeds are
 never skipped. `--skip-ttl-days <n>` expires skip decisions after N days so
 feeds are periodically re-evaluated.
 
-When the node answers `429` to an ingest POST, the crawler sends the same POST
-again, at most 6 times in all. It waits for the `Retry-After` of the node, or
-1, 2, 4, 8 and 16 seconds. So a fast pass slows down and does not drop a feed.
+When the node answers `429` to an ingest POST, or does not accept the
+connection, the crawler sends the same POST again, at most 8 times in all. It
+waits for the `Retry-After` of the node, or 1, 2, 4, 8, 16, 32 and 60 seconds.
+The longest wait is 60 seconds. So a fast pass slows down, and a restart of the
+node drops no feed.
 
 #### Gossip options
 
@@ -583,17 +627,29 @@ again, at most 6 times in all. It waits for the `Retry-After` of the node, or
 | `--skip-known-non-music` | | off | Skip feeds proven non-music by prior crawl |
 | `--skip-ttl-days <n>` | | off | Re-evaluate skip decisions after N days |
 | `-q, --quiet` | | off | Hide non-music medium rejections |
+| `--audit-output <path>` | | off | Write the accepted `200 OK` feeds as cached-feed NDJSON |
+| `--audit-replace` | | off | Replace `--audit-output` instead of appending to it |
+
+The packaged unit and the Compose service start `gossip` from environment
+values. Each value adds one flag: `GOSSIP_STATE_DB` (`--state`),
+`FEED_SKIP_DB` (`--skip-db`), `GOSSIP_SSE_URL` (`--sse-url`),
+`GOSSIP_ARCHIVE_DB` (`--archive-db`), `GOSSIP_SINCE_HOURS` (`--since-hours`),
+`GOSSIP_SKIP_TTL_DAYS` (`--skip-ttl-days`), `CONCURRENCY`,
+`GOSSIP_SKIP_KNOWN_NON_MUSIC` (default `1`) and `GOSSIP_QUIET`. The crawler
+itself does not read the `GOSSIP_` values.
 
 ### Fetch cache
 
-`feed`, `refresh`, `gossip`, and `import` share one cache file, `feed_cache.db`
+`feed`, `refresh`, `podcastindex`, `gossip`, and `import` share one cache file, `feed_cache.db`
 by default. The file holds the validators and the last body of each URL the
 crawler fetched. The crawler sends a conditional GET when the cache holds a
 row for that URL. A `304` answer skips the ingest POST when the node already
 holds that content. The crawler sends the kept body again after
 `[publisher] publisher_not_named` or while the node reports
-`retire_pending: true`. At the first start of this release, the crawler
-clears each cached node answer `rejected` one time (ADR 0110 §10.6).
+`retire_pending: true`. The cache keeps no row after a medium rejection or a
+node `413`. Each cache file clears its cached node answers `rejected` and its
+parse error answers one time, and records this in `feed_cache_meta`
+(ADR 0110 §10.6).
 
 A forced pass still submits the kept body on a `304`. Pass `--no-revalidate`
 to send no conditional header, for a host that answers with an incorrect
@@ -624,6 +680,23 @@ replay:
   each body as a mirror, changes no record, and stores the copy summary again,
   with its item titles and image (stophammer ADR 0058 §1c).
 
+### What A Fetch Does
+
+- The crawler fetches only public hosts. It refuses a private or local address
+  before each redirect hop (stophammer ADR 0054).
+- It follows at most 10 redirects. The ingest request gives each hop.
+- It reads at most 16 MiB of a body.
+- `feed`, `refresh`, `podcastindex` and `gossip` send one gone report to the
+  node for a `404` or `410` with no redirect, and for a `2xx` body that it
+  cannot parse (stophammer ADR 0067 and ADR 0121). `import` and `ndjson` send
+  no gone report.
+- `feed`, `refresh` and `gossip` follow the publisher link of a feed and the
+  albums of a `musicL` list. `feed` and `refresh` follow in three waves: the
+  input feeds, the feeds that they name, and the album list of a publisher
+  that an album names. `gossip` follows in two levels. One feed gives at most
+  200 follow URLs, or 1,000 for a `musicL` list. One pass takes at most 50,000
+  follow URLs.
+
 ## Environment variables
 
 - **`CRAWL_TOKEN`** (required) --
@@ -639,15 +712,18 @@ replay:
   Default: `./feed_cache.db`. Not read by `ndjson` mode, which does not fetch.
 - **`CONCURRENCY`** --
   Worker pool size.
-  Default: `5` (feed/import/refresh) / `3` (gossip)
+  Default: `5` (feed, refresh, podcastindex, import, ndjson) / `3` (gossip)
 - **`DISCOVER_GROUPS`** --
   Groups that `gossip` and `import` can send without a node record.
   Default: `music`. Set comma-separated group names.
 - **`HOST_DELAY_MS`** --
-  Minimum distance between fetches to the same host. Feed and refresh modes
-  always apply it. Gossip mode applies it to a follow fetch only (ADR 0049
+  Minimum distance between fetches to the same host. The feed, refresh and
+  podcastindex modes always apply it. Gossip mode applies it to a follow fetch only (ADR 0049
   §2).
   Default: `1500`
+- **`FAILED_FEEDS_OUTPUT`** --
+  The file of retryable feed URLs, for feed, refresh and podcastindex.
+  Default: `./failed_feeds.txt`
 - **`FEED_URLS`** --
   Comma- or newline-separated URLs (feed mode only).
 - **`PODCASTINDEX_DB_URL`** --
@@ -666,16 +742,26 @@ replay:
 ```text
 stophammer-crawler
   src/
-    main.rs           CLI dispatcher (clap subcommands)
-    crawl.rs          Shared pipeline: fetch → SHA-256 → parse → POST
-    pool.rs           Bounded concurrency pool (tokio semaphore)
-    dedup.rs          In-memory cooldown map (gossip mode)
-    feed_skip.rs      Shared skip-memory database for proven irrelevant feeds
+    main.rs              CLI dispatcher (clap subcommands)
+    crawl.rs             Shared pipeline: fetch → SHA-256 → parse → POST
+    fetch_guard.rs       Public hosts only (stophammer ADR 0054)
+    follow.rs            Publisher and musicL follow URLs
+    url_queue.rs         Limit of follow URLs in one pass
+    feed_cache.rs        Shared fetch cache (ADR 0050)
+    feed_skip.rs         Shared skip-memory database for proven irrelevant feeds
+    node_mediums.rs      Groups of the node and DISCOVER_GROUPS
+    ping_window.rs       Podping window (stophammer ADR 0062)
+    dedup.rs             Cooldown of follow URLs (gossip mode)
+    pool.rs              Bounded concurrency pool (tokio semaphore)
+    podcastindex_api.rs  PodcastIndex API client
     modes/
-      batch.rs        Load URLs from file/env/stdin, run pool
-      import.rs       PodcastIndex DB batches, resume cursor, import memory
-      ndjson.rs       Replay cached feed NDJSON without re-fetching
-      gossip.rs       SSE listener and optional archive replay for gossip-listener
+      batch.rs           Load URLs from file/env/stdin, run pool (feed)
+      refresh.rs         Feed list of the node
+      podcastindex.rs    PodcastIndex music list pass
+      podcastindex_tag.rs  PodcastIndex tag list export
+      import.rs          PodcastIndex DB batches, resume cursor, import memory
+      ndjson.rs          Replay cached feed NDJSON without re-fetching
+      gossip.rs          SSE listener and optional archive replay for gossip-listener
 ```
 
 The core pipeline in `crawl.rs` calls `stophammer-parser` as a Rust library — no
@@ -691,8 +777,8 @@ subprocess spawning. Every mode feeds URLs into the same `crawl_feed()` function
    Gossip and import do this before they send the feed. Other modes ignore it.
 5. **POST** the result as JSON to the stophammer `/ingest/feed` endpoint
 
-Concurrency is bounded by a tokio semaphore — crawl and import modes drain a
-fixed task list; gossip mode runs an unbounded stream with a permit-based cap.
+Concurrency is bounded by a tokio semaphore. The feed, refresh, podcastindex
+and import modes drain a fixed task list; gossip mode runs an unbounded stream with a permit-based cap.
 
 ## Docker
 
@@ -718,15 +804,23 @@ docker compose up -d gossip
 
 # Batch import from PodcastIndex
 docker compose run --rm import
+
+# Wavlake-only import
+docker compose run --rm import-wavlake
+
+# One pass of the PodcastIndex music list
+docker compose run --rm podcastindex
 ```
+
+The Compose stack has no `refresh` service. Run `refresh` with the
+`stophammer-crawler` service.
 
 The `stophammer-crawler` service requires `CRAWL_TOKEN` and `INGEST_URL` in
 [packaging/env/crawler-feed.compose.env](../packaging/env/crawler-feed.compose.env).
-The `gossip` and `import` services use separate env files configured in the compose stack.
-
-For day-to-day operation, run the binary directly or provide your own scheduler / compose
-deployment around `stophammer-crawler gossip`, `stophammer-crawler import`, or
-`stophammer-crawler feed`.
+The `gossip`, `import`, `import-wavlake` and `podcastindex` services each use
+their own env file in `packaging/env/`. Compose has no timer. Start the
+one-shot services from a scheduler of the host, with the schedule in
+[Schedule Of A Packaged Install](#schedule-of-a-packaged-install).
 
 ## License
 
