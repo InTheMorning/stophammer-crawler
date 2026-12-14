@@ -83,8 +83,8 @@ time. On 2026-09-25, 221 rows with the answer `ingest_error` held 216 MiB of
 the 252 MiB cache.
 
 A `304` sends the kept body again after `[publisher] publisher_not_named` or
-while `retire_pending` is true. No skip applies while `retire_pending` is true
-(`stophammer` ADR 0110 §10.5).
+`[person] person_not_named`, or while `retire_pending` is true.
+No skip applies while `retire_pending` is true (`stophammer` ADR 0110 §10.5).
 
 `FORCE_REINGEST` and `--force` stay global to a run. `src/crawl.rs:350` adds
 `force_reingest` to each `/ingest/feed` payload, whatever the mode. Thus a
@@ -108,10 +108,14 @@ during a corrective pass.
   The window is 30 seconds. It doubles to at most 1 hour after a crawl that
   changes nothing. The skip list runs before the window. A follow URL keeps its own cooldown of
   5 minutes in `src/dedup.rs`.
-- **`feed`, `refresh` and `gossip` follow a publisher link or a list feed.**
+- **`feed`, `refresh` and `gossip` follow publisher links, list feeds and work credits.**
   The tests of the archived stophammer ADR 0049 section 2 own the publisher
   rule. The tests of the archived ADR 0060 sections 5 and 6 own the list
   rule.
+
+  ADR 0130 §6 owns the work credit rule. Channel and item credits give
+  their `feedUrl`. A person feed gives no URL from its remote items.
+  A refusal of a person feed causes no skip.
 - **The node owns the index.** Local SQLite holds progress and memory of
   attempts only.
 - `DISCOVER_GROUPS` controls new feeds in `gossip` and `import`. Its default

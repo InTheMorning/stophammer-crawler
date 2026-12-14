@@ -74,7 +74,10 @@ impl NodeMediums {
     }
 
     pub(crate) fn selects_medium(&self, medium: &str) -> bool {
-        medium.eq_ignore_ascii_case("publisher") || self.is_open_medium(medium)
+        matches!(
+            medium_group::classify(Some(medium)),
+            medium_group::MediumClass::Publisher | medium_group::MediumClass::Person
+        ) || self.is_open_medium(medium)
     }
 }
 
@@ -98,6 +101,15 @@ fn parse_discover_groups(value: Option<&str>) -> Result<Vec<MediumGroup>, String
 mod tests {
     use super::parse_discover_groups;
     use stophammer_parser::medium_group::MediumGroup;
+
+    #[test]
+    fn selects_person_without_an_open_group() {
+        let groups = super::NodeMediums::from_entries(Vec::new());
+        for medium in ["person", " Person ", "PERSON", "publisher"] {
+            assert!(groups.selects_medium(medium));
+        }
+        assert!(!groups.selects_medium("music"));
+    }
 
     #[test]
     fn discover_groups_defaults_to_music() {

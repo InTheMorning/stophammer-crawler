@@ -63,6 +63,7 @@ fn repeated_failure(outcome: &str, reason: Option<&str>) -> Option<String> {
 /// A publisher feed with another refusal is not skipped. It can pass now,
 /// because it can list only playlists (`stophammer` ADR 0101 §4), or because
 /// it now carries a block that retires its record (`stophammer` ADR 0057 §3).
+/// A person feed with a refusal is not skipped (`stophammer` ADR 0130 §6).
 /// The shared skip list and the gossip feed memory both use this rule.
 pub(crate) fn prior_medium_gate_skip(
     outcome: &str,
@@ -82,7 +83,13 @@ pub(crate) fn prior_medium_gate_skip(
     if reason == "[publisher] publisher_not_named" {
         return (!retry_due).then(|| format!("prior refusal: {reason}"));
     }
-    if medium.is_some_and(|value| value.eq_ignore_ascii_case("publisher")) {
+    if medium.is_some_and(|value| {
+        matches!(
+            stophammer_parser::medium_group::classify(Some(value)),
+            stophammer_parser::medium_group::MediumClass::Publisher
+                | stophammer_parser::medium_group::MediumClass::Person
+        )
+    }) {
         return None;
     }
     let medium_gate = reason.starts_with("[medium_music]") || reason.starts_with("[medium_group]");
@@ -103,10 +110,10 @@ pub(crate) fn prior_medium_gate_skip(
 pub(crate) const UNPARSED_NO_MEDIUM_SKIP_REASON: &str =
     "no podcast:medium in a body that does not parse";
 
-/// Gives `true` for a medium that the crawler selects: `publisher`, or a
-/// medium of a group with the admission `open` (`stophammer` ADR 0110 §9.2).
-/// Letter case has no effect. A node with no `mediums` field gives `music`,
-/// `musicL` and `publisher`.
+/// Gives `true` for a medium that the crawler selects.
+/// The crawler selects `publisher`, `person`, and each medium of an open group
+/// (`stophammer` ADR 0110 §9.2 and ADR 0130 §6). Letter case has no effect.
+/// A node with no `mediums` field gives `music`, `musicL`, `publisher` and `person`.
 pub(crate) fn is_index_medium(raw_medium: &str, groups: &NodeMediums) -> bool {
     groups.selects_medium(raw_medium)
 }
@@ -412,6 +419,44 @@ mod tests {
     }
 
     #[test]
+    fn does_not_skip_person_after_refusal() {
+        let directory = tempfile::tempdir().expect("create test directory");
+        let db = FeedSkipDb::open(directory.path().join("skip.db").to_str().unwrap());
+        let url = "https://person.example/feed.xml";
+        for medium in ["person", " Person ", "PERSON"] {
+            for reason in [
+                "[person] person_not_named",
+                "[medium_music] unknown medium",
+                "[medium_group] unknown medium",
+            ] {
+                let report = report_with(
+                    CrawlOutcome::Rejected {
+                        reason: reason.into(),
+                        warnings: vec![],
+                    },
+                    Some(200),
+                    Some(medium),
+                    None,
+                );
+                db.record_outcome(url, &report, "test");
+                assert_eq!(db.should_skip(url, None), None);
+                for outcome in ["rejected", "skipped_known_irrelevant"] {
+                    assert_eq!(
+                        prior_medium_gate_skip(
+                            outcome,
+                            Some(reason),
+                            Some(medium),
+                            &NodeMediums::default_node(),
+                            0,
+                        ),
+                        None
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn does_not_skip_publisher_after_medium_music_rejection() {
         let db = FeedSkipDb::open(&temp_db());
         let report = report_with(
@@ -581,7 +626,7 @@ mod tests {
     #[test]
     fn a_node_with_no_groups_selects_music() {
         let groups = NodeMediums::default_node();
-        for medium in ["music", "musicL", "publisher"] {
+        for medium in ["music", "musicL", "publisher", "person"] {
             assert!(
                 is_index_medium(medium, &groups),
                 "{medium} must be selected"

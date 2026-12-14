@@ -4,12 +4,16 @@
 //! `stophammer` ADR 0101 §2 and §3 change it. A music feed names its publisher
 //! feed. A publisher feed lists its music and `musicL` feeds.
 //! [`follow_urls`] gives the URLs on the other side of that link, for one
-//! feed. It reads only channel-level `podcast:remoteItem` references; an
-//! item-level reference, on a track, never comes back.
+//! feed. It reads channel-level `podcast:remoteItem` references.
+//! An item-level remote item gives no follow URL.
+//!
+//! Work credits also give their `feedUrl` at channel and item level
+//! (`stophammer` ADR 0130 §6). A person feed gives no URL from its remote items.
 
 use std::collections::HashSet;
 
 use crate::node_mediums::NodeMediums;
+use stophammer_parser::medium_group::{self, MediumClass};
 use stophammer_parser::types::IngestFeedData;
 
 /// The reason a feed was fetched (ADR 0049 §2, `stophammer` repository).
@@ -91,6 +95,9 @@ pub const MAX_FOLLOW_URLS_PER_LIST_FEED: usize = 1_000;
 /// `medium="Music"` counts. An item with no URL, or a URL whose scheme is
 /// not `http` or `https`, is skipped. The URL is never changed, and none is
 /// made from a GUID. Duplicates are removed; the first position is kept.
+///
+/// A work gives the `feedUrl` of each channel and item credit
+/// (`stophammer` ADR 0130 §6). A person feed gives no URL from its remote items.
 ///
 /// `feed`'s own `itunes:new-feed-url` (`stophammer` ADR 0052 §2) is added
 /// last, when it is present, it is a followable URL, and it is not
@@ -206,6 +213,21 @@ fn all_follow_urls(feed: &IngestFeedData, fetched_url: &str, groups: &NodeMedium
         }
     }
 
+    if matches!(medium_group::classify(feed_medium), MediumClass::Group(_)) {
+        for person in feed
+            .persons
+            .iter()
+            .chain(feed.tracks.iter().flat_map(|track| &track.persons))
+        {
+            if let Some(url) = person.feed_url.as_deref()
+                && is_followable_url(url)
+                && seen.insert(url.to_string())
+            {
+                urls.push(url.to_string());
+            }
+        }
+    }
+
     if let Some(new_feed_url) = feed.new_feed_url.as_deref()
         && new_feed_url != fetched_url
         && is_followable_url(new_feed_url)
@@ -316,6 +338,83 @@ mod tests {
             value_time_splits: Vec::new(),
             transcripts: Vec::new(),
             remote_items,
+        }
+    }
+
+    fn work_with_credits(medium: &str) -> IngestFeedData {
+        let xml = format!(
+            r#"<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+          <channel>
+            <title>Work</title>
+            <podcast:guid>work-guid</podcast:guid>
+            <podcast:medium>{medium}</podcast:medium>
+            <podcast:person feedUrl="https://channel.example/person.xml">Channel Person</podcast:person>
+            <podcast:person feedGuid="guid-only">No URL</podcast:person>
+            <podcast:person feedUrl="ftp://invalid.example/person.xml">Invalid URL</podcast:person>
+            <podcast:person feedUrl="http://127.0.0.1/person.xml">Private URL</podcast:person>
+            <item>
+              <title>Song</title>
+              <guid>song-guid</guid>
+              <enclosure url="https://work.example/song.mp3" type="audio/mpeg" length="1"/>
+              <podcast:person feedUrl="https://item.example/person.xml">Item Person</podcast:person>
+              <podcast:person feedUrl="https://channel.example/person.xml">Duplicate</podcast:person>
+            </item>
+          </channel>
+        </rss>"#
+        );
+        stophammer_parser::profile::stophammer()
+            .parse(&xml)
+            .expect("work must parse")
+    }
+
+    #[test]
+    fn a_work_gives_channel_and_item_credit_urls() {
+        for medium in ["music", "podcast"] {
+            let data = work_with_credits(medium);
+            assert_eq!(data.tracks.len(), 1);
+            assert_eq!(
+                follow_urls(&data, FETCHED_URL),
+                vec![
+                    "https://channel.example/person.xml",
+                    "https://item.example/person.xml"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn credit_urls_use_the_existing_limit() {
+        let mut data = work_with_credits("music");
+        data.remote_items = (0..200)
+            .map(|position| {
+                remote_item(
+                    position,
+                    Some("publisher"),
+                    Some(&format!("https://publisher-{position}.example/feed.xml")),
+                )
+            })
+            .collect();
+        let urls = follow_urls(&data, FETCHED_URL);
+        assert_eq!(urls.len(), 200);
+        assert_eq!(
+            urls.last().unwrap(),
+            "https://publisher-199.example/feed.xml"
+        );
+    }
+
+    #[test]
+    fn a_person_feed_gives_no_credit_or_remote_item_urls() {
+        let mut data = work_with_credits("person");
+        data.remote_items = vec![
+            remote_item(0, Some("music"), Some("https://work.example/feed.xml")),
+            remote_item(1, None, Some("https://other.example/feed.xml")),
+        ];
+        for level in [
+            FollowLevel::Input,
+            FollowLevel::Publisher,
+            FollowLevel::Listed,
+        ] {
+            assert!(follow_urls_at_level(&data, level, FETCHED_URL).is_empty());
         }
     }
 

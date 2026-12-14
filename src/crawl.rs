@@ -1167,11 +1167,13 @@ fn plan_after_response(status: u16, cached: Option<&CachedFeed>, force: bool) ->
     }
 
     if cached.node_answer.as_deref() == Some("rejected")
-        && (cached.node_reason.as_deref() == Some("[publisher] publisher_not_named")
-            || cached
-                .node_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("retire_pending=true")))
+        && (matches!(
+            cached.node_reason.as_deref(),
+            Some("[publisher] publisher_not_named" | "[person] person_not_named")
+        ) || cached
+            .node_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("retire_pending=true")))
     {
         return FetchAction::IngestKept;
     }
@@ -1213,13 +1215,14 @@ fn kept_final_url<'a>(url: &'a str, canonical_url: &'a str, redirects: &[Redirec
 /// change with no changed body (`stophammer` ADR 0051 §5, ADR 0053 §1). The
 /// crawler must not cache one of these as the node's answer, so a later
 /// `304` submits the kept body again and the new decision takes effect.
-const UNCACHED_NODE_REASONS: [&str; 6] = [
+const UNCACHED_NODE_REASONS: [&str; 7] = [
     "source_conflict",
     "record_conflict",
     "guid_change_pending",
     "blocked",
     "stale_submission",
     "[publisher] publisher_not_named",
+    "[person] person_not_named",
 ];
 
 /// Returns `true` when `outcome` is a rejection for one of the reasons in
@@ -1752,6 +1755,49 @@ pub(crate) mod tests {
             Some("https://img.example.com/artist.jpg")
         );
         assert_eq!(parsed.remote_items.len(), 1);
+    }
+
+    #[test]
+    fn parse_feed_xml_preserves_a_person_credit_list() {
+        let xml = r#"<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+          <channel>
+            <title>Person Feed</title>
+            <podcast:guid>person-feed-guid</podcast:guid>
+            <podcast:medium>person</podcast:medium>
+            <podcast:remoteItem feedGuid="work-guid" feedUrl="https://work.example/feed.xml"
+              itemGuid="song-guid" medium="music" rel="contributor" role="guitar" group="music"/>
+          </channel>
+        </rss>"#;
+        let parsed = parse_feed_xml(xml).expect("person feed must parse");
+        assert_eq!(parsed.raw_medium.as_deref(), Some("person"));
+        assert!(parsed.tracks.is_empty());
+        assert_eq!(parsed.remote_items.len(), 1);
+        let credit = &parsed.remote_items[0];
+        assert_eq!(credit.remote_feed_guid, "work-guid");
+        assert_eq!(
+            credit.remote_feed_url.as_deref(),
+            Some("https://work.example/feed.xml")
+        );
+        assert_eq!(credit.item_guid.as_deref(), Some("song-guid"));
+        assert_eq!(credit.medium.as_deref(), Some("music"));
+        assert_eq!(credit.rel.as_deref(), Some("contributor"));
+        assert_eq!(credit.role.as_deref(), Some("guitar"));
+        assert_eq!(credit.group_name.as_deref(), Some("music"));
+        assert!(crate::follow::follow_urls(&parsed, "https://person.example/feed.xml").is_empty());
+    }
+
+    #[test]
+    fn a_person_not_named_refusal_sends_the_kept_body_again() {
+        let mut cached = cached_with_answer(Some("rejected"));
+        cached.node_reason = Some("[person] person_not_named".to_string());
+        assert_eq!(
+            plan_after_response(304, Some(&cached), false),
+            FetchAction::IngestKept
+        );
+        assert!(is_uncached_node_answer(&CrawlOutcome::Rejected {
+            reason: "[person] person_not_named".to_string(),
+            warnings: Vec::new(),
+        }));
     }
 
     #[test]
