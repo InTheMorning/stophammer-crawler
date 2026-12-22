@@ -2,102 +2,15 @@
 //!
 //! `stophammer` ADR 0054 owns the rule this module applies. A fetch of a
 //! URL from RSS, or from a podping, connects only to a public address.
-//! This rule applies to the first URL and to each redirect hop. This crate
-//! does not depend on the `stophammer` node crate (ADR 0054 §5). It keeps
-//! its own copy of the rule.
+//! This rule applies to the first URL and to each redirect hop. The crate
+//! `musicindex-fetch-guard` owns the address test (musicindex ADR 0104
+//! R-LYRIC-9 item 2). This module applies that test to a `reqwest` fetch.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
+use musicindex_fetch_guard::is_public_ip;
 use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-
-/// `true` only for a public unicast address (`stophammer` ADR 0054 §1).
-///
-/// An IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`) or NAT64
-/// (`64:ff9b::/96`) IPv6 address takes the result of the IPv4 address
-/// inside it.
-#[must_use]
-pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-/// `true` only for a public IPv4 unicast address (`stophammer` ADR 0054
-/// §1): not loopback, private, link-local, CGNAT, multicast, broadcast,
-/// unspecified, documentation or benchmark.
-fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    if v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-    {
-        return false;
-    }
-
-    let octets = v4.octets();
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64; // 100.64.0.0/10
-    let is_test_net_1 = octets[0] == 192 && octets[1] == 0 && octets[2] == 2; // 192.0.2.0/24
-    let is_test_net_2 = octets[0] == 198 && octets[1] == 51 && octets[2] == 100; // 198.51.100.0/24
-    let is_test_net_3 = octets[0] == 203 && octets[1] == 0 && octets[2] == 113; // 203.0.113.0/24
-    let is_benchmark = octets[0] == 198 && (octets[1] & 0xFE) == 18; // 198.18.0.0/15
-
-    !(is_cgnat || is_test_net_1 || is_test_net_2 || is_test_net_3 || is_benchmark)
-}
-
-/// `true` only for a public IPv6 address (`stophammer` ADR 0054 §1): not
-/// loopback, unspecified, multicast, unique local, link-local or
-/// documentation. An embedded IPv4 address (mapped, compatible or NAT64)
-/// takes the result of [`is_public_ipv4`] on the address inside it.
-fn is_public_ipv6(v6: Ipv6Addr) -> bool {
-    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-        return false;
-    }
-    if is_unique_local(v6) || is_unicast_link_local(v6) || is_documentation_v6(v6) {
-        return false;
-    }
-    if let Some(v4) = embedded_ipv4(v6) {
-        return is_public_ipv4(v4);
-    }
-    true
-}
-
-/// `fc00::/7`, the unique local range.
-fn is_unique_local(v6: Ipv6Addr) -> bool {
-    (v6.segments()[0] & 0xFE00) == 0xFC00
-}
-
-/// `fe80::/10`, the link-local range.
-fn is_unicast_link_local(v6: Ipv6Addr) -> bool {
-    (v6.segments()[0] & 0xFFC0) == 0xFE80
-}
-
-/// `2001:db8::/32`, reserved for documentation.
-fn is_documentation_v6(v6: Ipv6Addr) -> bool {
-    let segments = v6.segments();
-    segments[0] == 0x2001 && segments[1] == 0x0db8
-}
-
-/// Extracts the IPv4 address inside an IPv4-mapped (`::ffff:0:0/96`),
-/// IPv4-compatible (`::/96`) or NAT64 (`64:ff9b::/96`) IPv6 address
-/// (`stophammer` ADR 0054 §1). [`is_public_ipv6`] checks loopback and
-/// unspecified first. `::1` and `::` never reach this function through
-/// that path.
-fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    match v6.segments() {
-        // ::ffff:a.b.c.d (IPv4-mapped), ::a.b.c.d (IPv4-compatible), or
-        // 64:ff9b::a.b.c.d (NAT64)
-        [0, 0, 0, 0, 0, 0 | 0xFFFF, hi, lo] | [0x0064, 0xFF9B, 0, 0, 0, 0, hi, lo] => {
-            let [a, b] = hi.to_be_bytes();
-            let [c, d] = lo.to_be_bytes();
-            Some(Ipv4Addr::new(a, b, c, d))
-        }
-        _ => None,
-    }
-}
 
 /// Rejects a scheme other than `http` or `https`, a URL with a user name or
 /// a password, and a host that is an IP literal and not public
@@ -226,7 +139,7 @@ mod tests {
 
     use reqwest::Url;
 
-    use super::{check_target, is_public_ip, resolved_addrs_are_public};
+    use super::{check_target, resolved_addrs_are_public};
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -236,9 +149,11 @@ mod tests {
         s.parse().expect("valid IPv6 literal in a test case")
     }
 
-    /// `stophammer` ADR 0054 §5, each address case, for [`is_public_ip`].
+    /// `stophammer` ADR 0054 §5, each address case. The crawler refuses a
+    /// DNS answer with such an address through `is_public_ip` of
+    /// `musicindex-fetch-guard`.
     #[test]
-    fn is_public_ip_rejects_each_case_of_adr_0054_section_5() {
+    fn a_resolver_answer_with_each_reserved_address_of_adr_0054_is_rejected() {
         let rejected = [
             ("IPv4 loopback", v4(127, 0, 0, 1)),
             ("IPv4 private 10/8", v4(10, 0, 0, 1)),
@@ -265,24 +180,25 @@ mod tests {
         ];
 
         for (label, ip) in rejected {
-            assert!(!is_public_ip(ip), "{label} ({ip}) must not be public");
+            assert!(
+                !resolved_addrs_are_public(&[SocketAddr::new(ip, 443)]),
+                "ADR 0054 §1: {label} ({ip}) must not be public"
+            );
         }
     }
 
     #[test]
-    fn is_public_ip_accepts_a_public_address_of_each_family() {
-        assert!(
-            is_public_ip(v4(1, 1, 1, 1)),
-            "a public IPv4 address must be public"
-        );
-        assert!(
-            is_public_ip(v6("2606:4700:4700::1111")),
-            "a public IPv6 address must be public"
-        );
-        assert!(
-            is_public_ip(v6("::ffff:1.1.1.1")),
-            "an IPv4-mapped public address must be public"
-        );
+    fn a_resolver_answer_with_a_public_address_of_each_family_is_accepted() {
+        for ip in [
+            v4(1, 1, 1, 1),
+            v6("2606:4700:4700::1111"),
+            v6("::ffff:1.1.1.1"),
+        ] {
+            assert!(
+                resolved_addrs_are_public(&[SocketAddr::new(ip, 443)]),
+                "ADR 0054 §1: {ip} must be public"
+            );
+        }
     }
 
     #[test]

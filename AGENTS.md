@@ -39,7 +39,9 @@ default redirect policy.
 
 [stophammer ADR 0054](../docs/adr/archive/0054-a-fetch-reaches-only-public-feed-hosts.md)
 tasks 001 and 002 are complete and deployed on 2026-09-25. `src/fetch_guard.rs` holds
-`is_public_ip`, `check_target` and `PublicOnlyResolver`. Each feed fetch client
+`check_target` and `PublicOnlyResolver`. Both use `is_public_ip` of the crate
+`musicindex-fetch-guard`, which owns the address test (musicindex ADR 0104).
+Each feed fetch client
 resolves through `PublicOnlyResolver`, and `fetch_following_redirects` calls
 `check_target` before each hop. A rejected target is a final fetch error with
 the reason `fetch_target_not_public`. `CrawlConfig::allow_private_targets` is
@@ -126,4 +128,5 @@ during a corrective pass.
 ## Commits
 
 `git@github.com:InTheMorning/stophammer-crawler.git`. This crate depends on
-`stophammer-parser` by the path `../stophammer-parser`.
+`stophammer-parser` by the path `../stophammer-parser`, and on
+`musicindex-fetch-guard` by a Git revision of `musicindex-lib` in `Cargo.toml`.

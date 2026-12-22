@@ -1712,6 +1712,7 @@ pub(crate) mod tests {
             locked: None,
             locked_owner: None,
             podroll: Vec::new(),
+            remote_items_without_feed_guid: 0,
             remote_items: Vec::new(),
             persons: Vec::new(),
             entity_ids: Vec::new(),

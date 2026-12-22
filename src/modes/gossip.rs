@@ -2454,6 +2454,7 @@ mod tests {
             locked: None,
             locked_owner: None,
             podroll: Vec::new(),
+            remote_items_without_feed_guid: 0,
             remote_items: vec![IngestRemoteFeedRef {
                 position: 0,
                 medium: Some("music".to_string()),
@@ -2502,6 +2503,7 @@ mod tests {
             locked: None,
             locked_owner: None,
             podroll: Vec::new(),
+            remote_items_without_feed_guid: 0,
             remote_items: vec![IngestRemoteFeedRef {
                 position: 0,
                 medium: Some("publisher".to_string()),
