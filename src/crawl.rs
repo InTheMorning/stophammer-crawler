@@ -1215,10 +1215,9 @@ fn kept_final_url<'a>(url: &'a str, canonical_url: &'a str, redirects: &[Redirec
 /// change with no changed body (`stophammer` ADR 0051 §5, ADR 0053 §1). The
 /// crawler must not cache one of these as the node's answer, so a later
 /// `304` submits the kept body again and the new decision takes effect.
-const UNCACHED_NODE_REASONS: [&str; 7] = [
+const UNCACHED_NODE_REASONS: [&str; 6] = [
     "source_conflict",
     "record_conflict",
-    "guid_change_pending",
     "blocked",
     "stale_submission",
     "[publisher] publisher_not_named",
@@ -2115,11 +2114,10 @@ pub(crate) mod tests {
     // ---- `is_uncached_node_answer` (`stophammer` ADR 0051 §5, ADR 0053 §1) ----
 
     #[test]
-    fn is_uncached_node_answer_is_true_for_each_of_the_five_reasons() {
+    fn is_uncached_node_answer_is_true_for_each_of_the_four_reasons() {
         for reason in [
             "source_conflict",
             "record_conflict",
-            "guid_change_pending",
             "blocked",
             "stale_submission",
         ] {
