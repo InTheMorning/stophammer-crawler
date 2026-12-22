@@ -67,8 +67,9 @@ cargo build --release --bins
 ```
 
 The container build does not require that sibling checkout in the Docker
-context. [Dockerfile](Dockerfile) clones `stophammer-parser` from Git during
-the builder stage and accepts optional build args:
+context. [Dockerfile](Dockerfile) uses a `stophammer-parser` directory in the
+context when one is there. If not, it clones `stophammer-parser` from Git
+during the builder stage. It accepts optional build args:
 
 ```bash
 docker build \
@@ -167,9 +168,9 @@ to the end. The path of `music` is `/v1`, and the path of each other group is
 
 The mode derives each address from the origin of `INGEST_URL`, so it reads the
 node it writes to. The `podcastindex` mode reads the same lists. `refresh`
-reads no local database,
-because `feed_skip.db` and `import_state.db` record what the crawler attempted
-and not what the index holds. stophammer ADR 0047 owns this decision.
+uses the fetch cache. It does not use `feed_skip.db` or `import_state.db` to
+select the corpus, because those files record what the crawler attempted and
+not what the index holds. stophammer ADR 0047 owns this decision.
 
 ```bash
 CRAWL_TOKEN=secret \
@@ -178,8 +179,9 @@ stophammer-crawler refresh \
   --concurrency 5
 ```
 
-Add `--force` when the feeds hold unchanged content. Without it the node stops
-each unchanged feed at `ContentHashVerifier`:
+Add `--force` when the feeds hold unchanged content. Without it the crawler
+sends no feed that gives `304` and that the node answered before. The node
+stops each other unchanged feed at `ContentHashVerifier`:
 
 ```bash
 CRAWL_TOKEN=secret \
@@ -243,7 +245,7 @@ Remove `--dry-run` after the first report looks correct.
 
 | Flag | Env | Default | Description |
 |------|-----|---------|-------------|
-| `--state <path>` | | `./import_state.db` | State database. It holds `music_list_attempts`, `import_gap_passes` and `import_gap_rows` |
+| `--state <path>` | | `./import_state.db` | State database. It holds `music_list_attempts`, `import_gap_passes`, `import_gap_rows` and `music_list_url_differences` |
 | `--skip-db <path>` | | `./feed_skip.db` | Shared skip database. The pass writes each fetch outcome with the source mode `podcastindex` |
 | `--feed-cache <path>` | `FEED_CACHE_DB` | `./feed_cache.db` | Shared cross-mode fetch cache (ADR 0050) |
 | `--api-base <url>` | `PODCASTINDEX_API_BASE` | `https://api.podcastindex.org/api/1.0` | API base URL. Use another value only with a local test server |
@@ -274,7 +276,8 @@ A dry run also prints `podcastindex: dry run, no URL went to the pipeline`.
 A candidate that fails waits 7 days before the next attempt. The wait is in
 `music_list_attempts`. No timer starts `import` (stophammer ADR 0118). The
 pass counts each feed that a manual `import` run accepted and that the music
-list does not hold.
+list does not hold. It counts only the feeds that `import` tried after the
+start of the last pass. The first pass counts nothing.
 
 ### podcastindex-tag
 
@@ -284,9 +287,11 @@ one NDJSON row for each feed. Each row has `id`, `title`, `url` and
 nothing to the node.
 
 The mode sends one request at a time, and it waits between the requests. It
-reads from `--start-at` until a page has no feeds. When `nextStartAt` is
+reads from `--start-at` until a page has no feeds or until `--max-requests`
+requests. When `nextStartAt` is
 missing or is not larger than `start_at`, the next request starts at the
-largest feed ID of the page plus 1. The mode then writes a log line.
+largest feed ID of the page plus 1. The mode then writes a log line. When
+that value is also not larger than `start_at`, the mode stops with an error.
 PodcastIndex can give `nextStartAt=1` for `start_at=1`.
 
 The mode stops at the first error, also at a `429`. It then writes the rows
@@ -352,8 +357,10 @@ stophammer-crawler import \
 ```
 
 If `--db` does not exist yet, the importer downloads the latest PodcastIndex
-snapshot archive from `https://public.podcastindex.org/podcastindex_feeds.db.tgz`,
-extracts the `.db` directly into place, and does not keep the `.tgz` on disk.
+snapshot archive from `--db-url`. The default is
+`https://public.podcastindex.org/podcastindex_feeds.db.tgz`. The importer
+extracts the `.db` to a temporary file, moves it into place, and does not keep
+the `.tgz` on disk.
 Use `--refresh-db` to check the remote snapshot with `If-Modified-Since` and
 download only when it changed.
 Downloads are streamed through gzip/tar extraction, so RAM usage stays low even
@@ -406,10 +413,10 @@ the currently pending row IDs and URLs instead of going silent.
 `--wavlake-only` is intentionally slower than normal import mode. Normal import
 skips Wavlake-hosted snapshot rows entirely. The Wavlake-specific mode queries
 only those rows, forces single-flight fetches, applies a small delay between
-requests, and if Wavlake returns `429 Too Many Requests` it backs off using the
-server's `Retry-After` value before attempting the next feed. Each Wavlake
-`429` also increases the ongoing inter-fetch delay by 1 second for the rest of
-that run. Wavlake scope does not imply any skip policy; use
+requests, and if Wavlake returns `429 Too Many Requests` or `503` it backs off
+using the server's `Retry-After` value before attempting the next feed. With
+no `Retry-After` value it waits 300 seconds. Each Wavlake `429` or `503` also
+increases the ongoing inter-fetch delay by 1 second for the rest of that run. Wavlake scope does not imply any skip policy; use
 `--skip-known-success` and/or `--skip-known-non-music` if you want to trade
 freshness for speed on reruns.
 
@@ -484,7 +491,8 @@ resumes from the last completed batch. `--reset` clears the cursor.
 Rows without `raw_xml` (e.g. fetch errors captured in the NDJSON) are
 automatically skipped. A row gets at most 3 ingest attempts when the
 node answers `408`, `425`, `429`, `502`, `503` or `504`, or when the connection
-fails. The wait between attempts doubles. Each POST also follows the node `429`
+fails. The wait between attempts is the `Retry-After` value of the node. With
+no such value, the wait doubles. Each POST also follows the node `429`
 rule of the `gossip` section.
 
 ### gossip
@@ -584,7 +592,7 @@ status, outcome, medium, attempt count). With `--skip-known-non-music`, feeds
 proven irrelevant by a prior crawl are skipped on future notifications:
 
 - HTTP 200 with a `raw_medium` that is in no `open` group of the node and is
-  not `publisher`, or
+  not `publisher` or `person`, or
 - a `[medium_music]` or `[medium_group]` refusal for a medium in no `open`
   group.
 
@@ -650,7 +658,7 @@ by default. The file holds the validators and the last body of each URL the
 crawler fetched. The crawler sends a conditional GET when the cache holds a
 row for that URL. A `304` answer skips the ingest POST when the node already
 holds that content. The crawler sends the kept body again after
-`[publisher] publisher_not_named` or while the node reports
+`[publisher] publisher_not_named` or `[person] person_not_named`, or while the node reports
 `retire_pending: true`. The cache keeps no row after a medium rejection or a
 node `413`. Each cache file clears its cached node answers `rejected` and its
 parse error answers one time, and records this in `feed_cache_meta`
@@ -668,15 +676,16 @@ applies each source body again with no request to a feed host:
 
 ```bash
 ./scripts/export-feed-cache-ndjson.py --cache /data/feed_cache.db \
-    --node-db /data/stophammer.db --output /data/repair.ndjson --since <unix>
+    --node-db /data/stophammer.db --output /data/repair.ndjson
 stophammer-crawler --force ndjson --input /data/repair.ndjson \
     --state /data/repair_state.db --reset
 ```
 
-The script opens both databases read-only. stophammer ADR 0051 owns the
+`--since` with a Unix time exports only the rows that the crawler fetched at
+or after that time. The script opens both databases read-only. stophammer ADR 0051 owns the
 rule that the replay applies.
 
-Two options export a different set of rows. Each needs `--force` in the
+Three options export a different set of rows. Each needs `--force` in the
 replay:
 
 - `--self-links` exports the rows at a declared self link that is not the
@@ -684,6 +693,8 @@ replay:
 - `--copies` exports the rows at the URL of a feed copy. The node classifies
   each body as a mirror, changes no record, and stores the copy summary again,
   with its item titles and image (stophammer ADR 0058 §1c).
+- `--value-blocks` exports the feeds of the refill pass of stophammer
+  ADR 0098 §6.
 
 ### What A Fetch Does
 
@@ -696,7 +707,9 @@ replay:
   cannot parse (stophammer ADR 0067 and ADR 0121). `import` and `ndjson` send
   no gone report.
 - `feed`, `refresh` and `gossip` follow the publisher link of a feed and the
-  albums of a `musicL` list. `feed` and `refresh` follow in three waves: the
+  albums of a `musicL` list. They also follow the `feedUrl` of each credit of
+  a work (stophammer ADR 0130 §6) and the `itunes:new-feed-url` of a feed
+  (stophammer ADR 0052 §2). `feed` and `refresh` follow in three waves: the
   input feeds, the feeds that they name, and the album list of a publisher
   that an album names. `gossip` follows in two levels. One feed gives at most
   200 follow URLs, or 1,000 for a `musicL` list. One pass takes at most 50,000
@@ -781,8 +794,9 @@ steps:
 2. **Hash** the raw response body with SHA-256
 3. **Parse** the XML with `stophammer-parser::profile::stophammer()`. No mode
    gives a fallback GUID. A body with no `<channel>`, no `<title>` or no
-   `podcast:guid` is a parse error, and the crawler sends no ingest for it
-   (`stophammer` ADR 0074 §3)
+   `podcast:guid` is a parse error, and the crawler sends no feed data for it
+   (`stophammer` ADR 0074 §3). For a `200` answer, the modes with gone reports
+   send a report with `parse_error` (`stophammer` ADR 0121)
 4. **Read** the node record for each group not named in `DISCOVER_GROUPS`.
    Gossip and import do this before they send the feed. Other modes ignore it.
 5. **POST** the result as JSON to the stophammer `/ingest/feed` endpoint

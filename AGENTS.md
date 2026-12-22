@@ -86,8 +86,8 @@ A `304` sends the kept body again after `[publisher] publisher_not_named` or
 `[person] person_not_named`, or while `retire_pending` is true.
 No skip applies while `retire_pending` is true (`stophammer` ADR 0110 §10.5).
 
-`FORCE_REINGEST` and `--force` stay global to a run. `src/crawl.rs:350` adds
-`force_reingest` to each `/ingest/feed` payload, whatever the mode. Thus a
+`FORCE_REINGEST` and `--force` stay global to a run. `src/crawl.rs` adds
+`force_reingest` to payloads with a feed body. Gone reports keep it `false`. Thus a
 forced pass must use `refresh`, which reads only feeds the index holds. A
 forced `import` run ingests feeds the index never held, and it grows the corpus
 during a corrective pass.
