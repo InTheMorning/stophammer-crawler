@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 use std::sync::mpsc;
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::chapters::ChaptersReader;
 use crate::crawl::{
     CrawlConfig, CrawlOutcome, CrawlReport, DEFAULT_USER_AGENT, FeedCache, crawl_feed_report,
 };
@@ -1659,11 +1660,17 @@ pub async fn run(
             eprintln!("gossip: {err}");
             std::process::exit(1);
         });
+    // ADR 0050 §1 (`stophammer` repository): the shared fetch cache, opened
+    // once beside the skip database, and passed by reference to each of
+    // the three fetch call sites (the notification fetch, and the two
+    // follow-fetch levels). The chapters reader uses it also.
+    let cache: FeedCache = Arc::new(std::sync::Mutex::new(FeedCacheDb::open(&feed_cache_path)));
     let config = Arc::new(
         CrawlConfig::from_env_with_force(force)
             .with_revalidate(revalidate)
             .with_report_gone(true)
-            .with_discover_groups(discover_groups),
+            .with_discover_groups(discover_groups)
+            .with_chapters_reader(ChaptersReader::new(Arc::clone(&cache))),
     );
     let client = Arc::new(create_async_client());
     let sem = Arc::new(Semaphore::new(concurrency));
@@ -1694,11 +1701,6 @@ pub async fn run(
     let skip_db = Arc::new(std::sync::Mutex::new(crate::feed_skip::FeedSkipDb::open(
         &skip_db_path,
     )));
-    // ADR 0050 §1 (`stophammer` repository): the shared fetch cache, opened
-    // once beside the skip database, and passed by reference to each of
-    // the three fetch call sites (the notification fetch, and the two
-    // follow-fetch levels).
-    let cache: FeedCache = Arc::new(std::sync::Mutex::new(FeedCacheDb::open(&feed_cache_path)));
 
     let archive_cursor = progress_store.get_archive_cursor();
 

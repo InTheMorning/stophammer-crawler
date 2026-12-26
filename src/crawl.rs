@@ -9,6 +9,7 @@ use stophammer_parser::medium_group::{self, MediumGroup};
 use stophammer_parser::profile;
 use stophammer_parser::types::IngestFeedData;
 
+use crate::chapters::{ChaptersReader, EpisodeTitles};
 use crate::feed_cache::{CachedFeed, FeedCacheDb, FetchedFeed, unix_now};
 use crate::fetch_guard;
 
@@ -65,6 +66,10 @@ pub struct CrawlConfig {
     pub report_gone: bool,
     /// Groups that gossip and import may discover without an existing node record.
     pub discover_groups: Option<Vec<MediumGroup>>,
+    /// Reads the chapters files before a submission (`stophammer` ADR 0136
+    /// §1). `None` by default. The `feed`, `refresh`, `podcastindex` and
+    /// `gossip` modes set it.
+    chapters: Option<ChaptersReader>,
     /// Dedicated HTTP client for ingest POSTs, built with connection pooling
     /// disabled so stale keep-alive sockets never cause spurious failures.
     ingest_client: reqwest::Client,
@@ -85,6 +90,7 @@ impl CrawlConfig {
             allow_private_targets: false,
             report_gone: false,
             discover_groups: None,
+            chapters: None,
             ingest_client: Self::build_ingest_client(ingest_timeout),
         }
     }
@@ -103,6 +109,7 @@ impl CrawlConfig {
             allow_private_targets: false,
             report_gone: false,
             discover_groups: None,
+            chapters: None,
             ingest_client: Self::build_ingest_client(ingest_timeout),
         }
     }
@@ -127,6 +134,14 @@ impl CrawlConfig {
     #[must_use]
     pub fn with_discover_groups(mut self, groups: Vec<MediumGroup>) -> Self {
         self.discover_groups = Some(groups);
+        self
+    }
+
+    /// Read the chapters files before each submission of a feed body, and
+    /// send the chapter titles (`stophammer` ADR 0136 §1 and §4).
+    #[must_use]
+    pub(crate) fn with_chapters_reader(mut self, reader: ChaptersReader) -> Self {
+        self.chapters = Some(reader);
         self
     }
 
@@ -295,8 +310,8 @@ const MAX_REDIRECT_HOPS: usize = 10;
 pub const MAX_FEED_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// A body read that [`read_capped_body`] stopped (`stophammer` ADR 0054 §2).
-enum BodyReadError {
-    /// The body passed [`MAX_FEED_BODY_BYTES`]. Not retryable. A later
+pub(crate) enum BodyReadError {
+    /// The body passed the limit of the read. Not retryable. A later
     /// attempt would meet the same body.
     TooLarge,
     /// The read itself failed, the same way a plain `resp.bytes()` call
@@ -305,7 +320,7 @@ enum BodyReadError {
 }
 
 impl BodyReadError {
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         match self {
             Self::TooLarge => "body_too_large".to_string(),
             Self::Fetch(e) => e.to_string(),
@@ -317,17 +332,21 @@ impl BodyReadError {
     }
 }
 
-/// Reads `resp`'s body, and stops as soon as it would pass
-/// [`MAX_FEED_BODY_BYTES`] (`stophammer` ADR 0054 §2).
+/// Reads `resp`'s body, and stops as soon as it would pass `max_bytes`. A
+/// feed uses [`MAX_FEED_BODY_BYTES`] (`stophammer` ADR 0054 §2), and a
+/// chapters file uses a smaller limit (`stophammer` ADR 0136 §1).
 ///
 /// A `Content-Length` header over the limit fails before the first chunk.
 /// Past that check, this reads the body one chunk at a time, so a large
 /// body never sits in one single allocation the size of the whole transfer
 /// before the size check runs. The limit applies after decompression: a
 /// chunk from `resp.chunk()` is already decoded.
-async fn read_capped_body(mut resp: reqwest::Response) -> Result<Vec<u8>, BodyReadError> {
+pub(crate) async fn read_capped_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
     if let Some(declared_len) = resp.content_length() {
-        let max_len = u64::try_from(MAX_FEED_BODY_BYTES).unwrap_or(u64::MAX);
+        let max_len = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if declared_len > max_len {
             return Err(BodyReadError::TooLarge);
         }
@@ -335,7 +354,7 @@ async fn read_capped_body(mut resp: reqwest::Response) -> Result<Vec<u8>, BodyRe
 
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(BodyReadError::Fetch)? {
-        if body.len() + chunk.len() > MAX_FEED_BODY_BYTES {
+        if body.len() + chunk.len() > max_bytes {
             return Err(BodyReadError::TooLarge);
         }
         body.extend_from_slice(&chunk);
@@ -347,8 +366,8 @@ async fn read_capped_body(mut resp: reqwest::Response) -> Result<Vec<u8>, BodyRe
 /// and whether the crawler should retry the fetch later. A rejection of
 /// ADR 0054 §1 (`stophammer` repository) is never retryable. A later
 /// attempt would see the same address.
-struct FetchLoopError {
-    reason: String,
+pub(crate) struct FetchLoopError {
+    pub(crate) reason: String,
     retryable: bool,
 }
 
@@ -388,7 +407,7 @@ impl FetchLoopError {
 /// with one that does not parse, stops the chain there: that answer becomes
 /// the last response. More than 10 hops gives a fetch error, the same limit
 /// `reqwest`'s own default policy gave before this change.
-async fn fetch_following_redirects(
+pub(crate) async fn fetch_following_redirects(
     start_url: &str,
     allow_private_targets: bool,
     build_request: impl Fn(&str) -> reqwest::RequestBuilder,
@@ -736,6 +755,10 @@ async fn send_to_node(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one separate part of the ingest request"
+)]
 async fn post_ingest_payload(
     canonical_url: &str,
     source_url: &str,
@@ -744,6 +767,7 @@ async fn post_ingest_payload(
     feed_data: &IngestFeedData,
     config: &CrawlConfig,
     redirects: &[RedirectHop],
+    chapter_titles: &[EpisodeTitles],
 ) -> CrawlOutcome {
     let mut payload = serde_json::json!({
         "canonical_url": canonical_url,
@@ -766,8 +790,30 @@ async fn post_ingest_payload(
     if config.force_reingest {
         payload["force_reingest"] = serde_json::json!(true);
     }
+    // `stophammer` ADR 0136 §4: the field is outside `feed_data`.
+    if !chapter_titles.is_empty() {
+        payload["chapter_titles"] = serde_json::json!(chapter_titles);
+    }
 
-    let ingest_resp = match send_to_node(&payload, config).await {
+    let mut sent = send_to_node(&payload, config).await;
+    // `stophammer` ADR 0136 §4: the titles can make the request too large.
+    // The status decides, because the body of this answer can fail to
+    // arrive.
+    if sent
+        .as_ref()
+        .is_ok_and(|response| response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE)
+        && payload
+            .as_object_mut()
+            .is_some_and(|fields| fields.remove("chapter_titles").is_some())
+    {
+        eprintln!(
+            "  chapters: {}: the node answered 413; send again without chapter titles",
+            feed_data.feed_guid
+        );
+        sent = send_to_node(&payload, config).await;
+    }
+
+    let ingest_resp = match sent {
         Ok(r) => r,
         Err(e) => {
             return CrawlOutcome::IngestError {
@@ -1060,6 +1106,12 @@ pub async fn ingest_cached_feed_report(
         );
     }
 
+    // `stophammer` ADR 0136 §1: only a body that goes to the node gets reads.
+    let chapter_titles = match &config.chapters {
+        Some(reader) => reader.read(&feed_data, config, unix_now()).await,
+        None => Vec::new(),
+    };
+
     let outcome = post_ingest_payload(
         canonical_url,
         source_url,
@@ -1068,6 +1120,7 @@ pub async fn ingest_cached_feed_report(
         &feed_data,
         config,
         redirects,
+        &chapter_titles,
     )
     .await;
 
@@ -1239,7 +1292,7 @@ fn is_uncached_node_answer(outcome: &CrawlOutcome) -> bool {
 
 /// Read one header's value as owned text, when it is present and valid
 /// UTF-8.
-fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+pub(crate) fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
@@ -1461,7 +1514,7 @@ const ETAG_COMPRESSION_SUFFIXES: &[&str] = &["-gzip", "-br"];
 /// `-gzip` tag for a compressed body but matches only the plain tag, so the
 /// list lets the crawler match either server's own `ETag`. The stored value
 /// never changes; only the request carries the extra tag.
-fn if_none_match_value(etag: &str) -> String {
+pub(crate) fn if_none_match_value(etag: &str) -> String {
     let trimmed = etag.trim();
 
     // A weak validator's `W/` prefix is not part of the quoted tag. Split it
@@ -1567,7 +1620,7 @@ pub async fn crawl_feed_report(
     let final_url = Some(resp.url().to_string());
     let headers = resp.headers().clone();
 
-    let body = match read_capped_body(resp).await {
+    let body = match read_capped_body(resp, MAX_FEED_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => {
             return build_crawl_report(
@@ -2166,14 +2219,15 @@ pub(crate) mod tests {
 
     /// One HTTP/1.1 request, captured from a stub connection.
     pub(crate) struct StubRequest {
-        method: String,
-        body: Vec<u8>,
+        pub(crate) method: String,
+        pub(crate) path: String,
+        pub(crate) body: Vec<u8>,
         headers: HashMap<String, String>,
     }
 
     impl StubRequest {
         /// Read one header's value, by a case-insensitive name.
-        fn header(&self, name: &str) -> Option<&str> {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
             self.headers
                 .get(&name.to_ascii_lowercase())
                 .map(String::as_str)
@@ -2181,7 +2235,7 @@ pub(crate) mod tests {
     }
 
     /// Read one HTTP/1.1 request head and body from `stream`.
-    async fn read_stub_request(stream: &mut TcpStream) -> StubRequest {
+    pub(crate) async fn read_stub_request(stream: &mut TcpStream) -> StubRequest {
         let mut reader = BufReader::new(stream);
 
         let mut request_line = String::new();
@@ -2189,11 +2243,9 @@ pub(crate) mod tests {
             .read_line(&mut request_line)
             .await
             .expect("read stub request line");
-        let method = request_line
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_string();
+        let mut words = request_line.split_whitespace();
+        let method = words.next().unwrap_or_default().to_string();
+        let path = words.next().unwrap_or_default().to_string();
 
         let mut headers = HashMap::new();
         loop {
@@ -2225,6 +2277,7 @@ pub(crate) mod tests {
 
         StubRequest {
             method,
+            path,
             body,
             headers,
         }
@@ -3259,6 +3312,7 @@ pub(crate) mod tests {
             &sample_feed_data(),
             &config,
             &[],
+            &[],
         )
         .await;
 
@@ -3308,6 +3362,7 @@ pub(crate) mod tests {
             &sample_feed_data(),
             &config,
             &[],
+            &[],
         )
         .await;
 
@@ -3337,6 +3392,7 @@ pub(crate) mod tests {
             "hash",
             &sample_feed_data(),
             &config,
+            &[],
             &[],
         )
         .await;

@@ -1,3 +1,4 @@
+mod chapters;
 mod crawl;
 mod dedup;
 mod feed_cache;

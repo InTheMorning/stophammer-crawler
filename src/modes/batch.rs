@@ -3,6 +3,7 @@ use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::chapters::ChaptersReader;
 use crate::crawl::{
     CrawlConfig, CrawlOutcome, CrawlReport, DEFAULT_USER_AGENT, FeedCache, crawl_feed_report,
 };
@@ -704,17 +705,18 @@ pub(crate) async fn run_urls_with_sink(
         host_delay_ms
     );
 
+    let cache: FeedCache = Arc::new(std::sync::Mutex::new(FeedCacheDb::open(&feed_cache)));
     let config = Arc::new(
         CrawlConfig::from_env_with_force(force)
             .with_revalidate(revalidate)
-            .with_report_gone(true),
+            .with_report_gone(true)
+            .with_chapters_reader(ChaptersReader::new(Arc::clone(&cache))),
     );
     let client = Arc::new(build_feed_fetch_client());
     let failed_feeds = Arc::new(std::sync::Mutex::new(Vec::new()));
     let fetch_counts = Arc::new(std::sync::Mutex::new(FetchCounts::default()));
     let follow_queue = FollowQueueLimit::new(MAX_FOLLOW_QUEUE_URLS);
     let host_throttle = Arc::new(HostThrottle::new(Duration::from_millis(host_delay_ms)));
-    let cache: FeedCache = Arc::new(std::sync::Mutex::new(FeedCacheDb::open(&feed_cache)));
 
     let step: Arc<_> = Arc::new(move |url: String| {
         let client = Arc::clone(&client);

@@ -83,6 +83,22 @@ type CacheRow = (
     Option<i64>,
 );
 
+/// The row of one chapters URL, without its chapter list (`stophammer`
+/// ADR 0136 §2). [`FeedCacheDb::get_chapters_list`] gives the list.
+///
+/// `has_list` is `false` and `fetched_at` is `None` when no read of the URL
+/// gave a chapter list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChaptersRow {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub has_list: bool,
+    /// The time of the last good read.
+    pub fetched_at: Option<i64>,
+    /// The time of the last failed read, after the last good read.
+    pub failed_at: Option<i64>,
+}
+
 /// Shared cross-mode fetch cache (ADR 0050 §1, `stophammer` repository).
 ///
 /// Each mode reads and writes it through a conditional GET. A container
@@ -126,9 +142,17 @@ impl FeedCacheDb {
                 node_reason    TEXT,
                 answered_at    INTEGER
             ) STRICT;
-            CREATE TABLE IF NOT EXISTS feed_cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;",
+            CREATE TABLE IF NOT EXISTS feed_cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS chapters_cache (
+                url            TEXT PRIMARY KEY,
+                etag           TEXT,
+                last_modified  TEXT,
+                chapters_json  TEXT,
+                fetched_at     INTEGER,
+                failed_at      INTEGER
+            ) STRICT;",
         )
-        .expect("failed to create feed_cache table");
+        .expect("failed to create the feed cache tables");
 
         let db = Self { conn };
         db.clear_rejected_answers_once();
@@ -235,6 +259,88 @@ impl FeedCacheDb {
             ],
         ) {
             eprintln!("feed_cache: WARNING: failed to store cache row for {url}: {e}");
+        }
+    }
+
+    /// Read the chapters row for `url`, without its list. Give `None` when
+    /// no row exists, or when the store cannot answer.
+    pub fn get_chapters(&self, url: &str) -> Option<ChaptersRow> {
+        self.conn
+            .query_row(
+                "SELECT etag, last_modified, chapters_json IS NOT NULL, fetched_at, failed_at
+                 FROM chapters_cache WHERE url = ?1",
+                params![url],
+                |row| {
+                    Ok(ChaptersRow {
+                        etag: row.get(0)?,
+                        last_modified: row.get(1)?,
+                        has_list: row.get(2)?,
+                        fetched_at: row.get(3)?,
+                        failed_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .unwrap_or_else(|e| {
+                eprintln!("feed_cache: WARNING: failed to read a chapters row: {e}");
+                None
+            })
+    }
+
+    /// Read the kept chapter list of `url`, as JSON. Give `None` when the
+    /// row holds no list, or when the store cannot answer.
+    pub fn get_chapters_list(&self, url: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT chapters_json FROM chapters_cache WHERE url = ?1",
+                params![url],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .unwrap_or_else(|e| {
+                eprintln!("feed_cache: WARNING: failed to read a chapters list: {e}");
+                None
+            })
+            .flatten()
+    }
+
+    /// Replace the chapters row for `url` after a `200`. Clear the failure.
+    pub fn put_chapters(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        chapters_json: &str,
+        fetched_at: i64,
+    ) {
+        if let Err(e) = self.conn.execute(
+            "INSERT OR REPLACE INTO chapters_cache
+                (url, etag, last_modified, chapters_json, fetched_at, failed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![url, etag, last_modified, chapters_json, fetched_at],
+        ) {
+            eprintln!("feed_cache: WARNING: failed to store a chapters row: {e}");
+        }
+    }
+
+    /// Record a `304`: the kept list is current at `fetched_at`.
+    pub fn touch_chapters(&self, url: &str, fetched_at: i64) {
+        if let Err(e) = self.conn.execute(
+            "UPDATE chapters_cache SET fetched_at = ?2, failed_at = NULL WHERE url = ?1",
+            params![url, fetched_at],
+        ) {
+            eprintln!("feed_cache: WARNING: failed to update a chapters row: {e}");
+        }
+    }
+
+    /// Record a failed read. Keep the list and the validators of the row.
+    pub fn fail_chapters(&self, url: &str, failed_at: i64) {
+        if let Err(e) = self.conn.execute(
+            "INSERT INTO chapters_cache (url, failed_at) VALUES (?1, ?2)
+             ON CONFLICT(url) DO UPDATE SET failed_at = excluded.failed_at",
+            params![url, failed_at],
+        ) {
+            eprintln!("feed_cache: WARNING: failed to record a chapters failure: {e}");
         }
     }
 
@@ -453,6 +559,25 @@ mod tests {
              {elapsed:?} for the write lock. Read the mark before the UPDATE \
              in clear_rejected_answers_once."
         );
+    }
+
+    #[test]
+    fn a_cache_file_of_an_earlier_release_gets_the_chapters_table() {
+        let path = temp_db();
+        let earlier = FeedCacheDb::open(&path);
+        earlier
+            .conn
+            .execute_batch("DROP TABLE chapters_cache;")
+            .expect("drop the table");
+        drop(earlier);
+
+        let db = FeedCacheDb::open(&path);
+        db.fail_chapters("https://example.com/c.json", 5);
+
+        let row = db
+            .get_chapters("https://example.com/c.json")
+            .expect("chapters row");
+        assert_eq!((row.failed_at, row.fetched_at), (Some(5), None));
     }
 
     #[test]

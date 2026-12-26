@@ -561,4 +561,39 @@ mod tests {
             "the replay must not send the export GUID as feed data"
         );
     }
+
+    /// `stophammer` ADR 0136 §1: `ndjson` reads no chapters file.
+    #[tokio::test]
+    async fn a_replay_makes_no_chapters_request() {
+        use crate::crawl::tests::{spawn_counting_ingest_stub, test_config};
+
+        let (ingest_addr, ingest_count, ingest_handle) = spawn_counting_ingest_stub().await;
+        let (chapters_addr, chapters_count, chapters_handle) = spawn_counting_ingest_stub().await;
+        let config = test_config(format!("http://{ingest_addr}/ingest/feed"));
+        let raw_xml = format!(
+            r#"<rss xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Show</title><podcast:guid>ac746d09-7c3b-5bcd-b28a-f12d6456ca8f</podcast:guid><podcast:medium>music</podcast:medium><item><title>One</title><guid>one</guid><enclosure url="https://example.com/1.mp3" type="audio/mpeg" length="1"/><podcast:chapters url="http://{chapters_addr}/c.json" type="application/json+chapters"/><podcast:value type="lightning" method="keysend"><podcast:valueRecipient type="node" address="02bb" split="100"/><podcast:valueTimeSplit startTime="10" duration="60"><podcast:remoteItem feedGuid="11111111-1111-1111-1111-111111111111" itemGuid="song"/></podcast:valueTimeSplit></podcast:value></item></channel></rss>"#
+        );
+        let row = Candidate {
+            row_num: 1,
+            source_db: SourceDb {
+                feed_guid: "export-feed-guid".to_string(),
+                feed_url: "https://example.com/feed.xml".to_string(),
+                title: "Show".to_string(),
+            },
+            fetch: Fetch {
+                final_url: None,
+                http_status: Some(200),
+                content_sha256: None,
+                error: None,
+            },
+            raw_xml: Some(raw_xml.clone()),
+        };
+
+        replay_candidate(&row, &raw_xml, &config).await;
+        ingest_handle.abort();
+        chapters_handle.abort();
+
+        assert_eq!(ingest_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(chapters_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }

@@ -668,6 +668,39 @@ A forced pass still submits the kept body on a `304`. Pass `--no-revalidate`
 to send no conditional header, for a host that answers with an incorrect
 `ETag`. The `ndjson` mode does not fetch, so it has no `--feed-cache` flag.
 
+#### Chapters files
+
+A remote value time split names a song only by its GUIDs. Before the crawler
+submits a feed body, it reads the `podcast:chapters` file of each episode with
+a remote split. It sends the chapter title of each such split in the
+`chapter_titles` field of the ingest request (stophammer ADR 0136). `feed`,
+`refresh`, `podcastindex` and `gossip` do this. `import` and `ndjson` read no
+chapters file.
+
+The crawler reads a file only when its type is missing or contains `json`. It
+fetches only public hosts, and it reads at most 1 MiB of a decoded body. One
+limit of 10 seconds applies to a file, with its redirects. The crawler waits
+250 ms between two files. After a `429`, it reads no more files of that host
+for that submission.
+
+The table `chapters_cache` of the cache file keeps one row for each chapters
+URL. The row holds the validators, the chapter list and two times: the last
+good read and the last failure.
+
+- A list that is less than 24 hours old needs no request. An older one gets a
+  conditional GET, unless the pass has `--no-revalidate`.
+- After a failed read, the crawler sends no request for 7 days.
+- One submission reads at most 20 files and uses at most 30 seconds for them.
+  Files with no row come first, then the files of the newest episodes.
+- A forced pass ignores the wait of 7 days and has no limit of files. Its
+  time limit for one submission is 5 minutes.
+- The crawler uses a list only when it is less than 24 hours old after the
+  reads.
+
+A failed read does not stop the submission. The titles of one submission have
+at most 1 MiB of text. When the node answers `413` to a submission with titles,
+the crawler sends it again without them, and writes a line to the log.
+
 #### Replay the cache
 
 `scripts/export-feed-cache-ndjson.py` writes the cache rows of the stored feed
@@ -767,6 +800,7 @@ stophammer-crawler
     follow.rs            Publisher and musicL follow URLs
     url_queue.rs         Limit of follow URLs in one pass
     feed_cache.rs        Shared fetch cache (ADR 0050)
+    chapters.rs          Chapter titles of remote splits (stophammer ADR 0136)
     feed_skip.rs         Shared skip-memory database for proven irrelevant feeds
     node_mediums.rs      Groups of the node and DISCOVER_GROUPS
     ping_window.rs       Podping window (stophammer ADR 0062)

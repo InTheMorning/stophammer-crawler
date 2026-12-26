@@ -3319,6 +3319,32 @@ mod tests {
         );
     }
 
+    /// `stophammer` ADR 0136 §1: `import` reads no chapters file.
+    #[tokio::test]
+    async fn an_import_makes_no_chapters_request() {
+        use crate::crawl::tests::{
+            spawn_counting_ingest_stub, spawn_stub, stub_response, test_config,
+        };
+
+        let (chapters_addr, chapters_count, chapters_handle) = spawn_counting_ingest_stub().await;
+        let raw_xml = format!(
+            r#"<rss xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Show</title><podcast:guid>ac746d09-7c3b-5bcd-b28a-f12d6456ca8f</podcast:guid><podcast:medium>music</podcast:medium><item><title>One</title><guid>one</guid><enclosure url="https://example.com/1.mp3" type="audio/mpeg" length="1"/><podcast:chapters url="http://{chapters_addr}/c.json" type="application/json+chapters"/><podcast:value type="lightning" method="keysend"><podcast:valueRecipient type="node" address="02bb" split="100"/><podcast:valueTimeSplit startTime="10" duration="60"><podcast:remoteItem feedGuid="11111111-1111-1111-1111-111111111111" itemGuid="song"/></podcast:valueTimeSplit></podcast:value></item></channel></rss>"#
+        );
+        let (feed_addr, feed_handle) =
+            spawn_stub(stub_response("HTTP/1.1 200 OK", &[], raw_xml.as_bytes())).await;
+        let (ingest_addr, ingest_count, ingest_handle) = spawn_counting_ingest_stub().await;
+        let config = test_config(format!("http://{ingest_addr}/ingest/feed"));
+        let row = candidate_row(77, &format!("http://{feed_addr}/feed.xml"));
+
+        crawl_candidate(&reqwest::Client::new(), &row, &config, None).await;
+        feed_handle.await.expect("feed stub task");
+        ingest_handle.abort();
+        chapters_handle.abort();
+
+        assert_eq!(ingest_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(chapters_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// ADR 0074 §3: the `PodcastIndex` GUID of a snapshot row is not feed
     /// data. A body with no `podcast:guid` sends no ingest.
     #[tokio::test]
