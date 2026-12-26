@@ -462,7 +462,7 @@ fn parse_chapters(body: &[u8]) -> Option<Vec<Chapter>> {
         entries
             .iter()
             .filter_map(|entry| {
-                let start = entry.get("startTime")?.as_f64()?;
+                let start = start_secs(entry.get("startTime")?)?;
                 let title = entry.get("title")?.as_str()?.trim();
                 (start.is_finite() && !title.is_empty()).then(|| Chapter {
                     start_ms: to_ms(start),
@@ -472,6 +472,13 @@ fn parse_chapters(body: &[u8]) -> Option<Vec<Chapter>> {
             })
             .collect(),
     )
+}
+
+/// Reads a start time. Some files give the number as text (ADR 0136 §1).
+fn start_secs(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
 /// Changes a time in seconds to full milliseconds.
@@ -930,7 +937,12 @@ mod tests {
         let body = br#"{"chapters":[
             {"startTime": 2.5, "title": "  A  "},
             {"startTime": 3},
-            {"startTime": "4", "title": "text time"},
+            {"startTime": " 4.25 ", "title": "text time"},
+            {"startTime": "0:04", "title": "clock"},
+            {"startTime": "", "title": "empty"},
+            {"startTime": "NaN", "title": "not a number"},
+            {"startTime": "inf", "title": "infinite"},
+            {"startTime": null, "title": "null"},
             {"startTime": 5, "title": "   "},
             {"startTime": 6, "title": "hidden", "toc": false},
             {"startTime": 7, "title": "shown", "toc": true}
@@ -945,6 +957,7 @@ mod tests {
             parse_chapters(body),
             Some(vec![
                 chapter(2500, "A", false),
+                chapter(4250, "text time", false),
                 chapter(6000, "hidden", true),
                 chapter(7000, "shown", false),
             ])
