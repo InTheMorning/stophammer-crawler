@@ -812,6 +812,7 @@ mod tests {
             author_name: None,
             owner_name: None,
             pub_date: None,
+            date_warnings: Vec::new(),
             last_build_date: None,
             new_feed_url: None,
             locked: None,
